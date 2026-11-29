@@ -23,7 +23,7 @@ const br = zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM
 if (br.length >= 5 * 1024 * 1024) throw new Error("Compressed engine reaches the 5 MiB plugin limit");
 const hash = bytes => createHash("sha256").update(bytes).digest("hex");
 const metadata = JSON.parse(run("cargo", ["metadata", "--locked", "--format-version", "1", "--config", 'build.rustc-wrapper=""']));
-const versions = Object.fromEntries(metadata.packages.filter(p => p.name.startsWith("formualizer") || p.name === "agent-spreadsheet-stateless-wasm" || p.name === "agent-spreadsheet").map(p => [p.name, p.version]));
+const versions = Object.fromEntries(metadata.packages.filter(p => p.name.startsWith("formualizer") || p.name === "sheetport-spec" || p.name === "agent-spreadsheet-stateless-wasm" || p.name === "agent-spreadsheet").map(p => [p.name, p.version]));
 if (versions.formualizer !== "0.16.0" || !metadata.packages.find(p => p.name === "formualizer")?.source?.startsWith("registry+")) throw new Error("Expected crates.io formualizer 0.16.0");
 fs.mkdirSync(out, { recursive: true });
 // Keep readable wasm-bindgen glue, omitting the unused network-capable async
@@ -31,7 +31,7 @@ fs.mkdirSync(out, { recursive: true });
 let glue = fs.readFileSync(path.join(temporary, "formualizer_engine.js"), "utf8");
 const loadStart = glue.indexOf("async function __wbg_load(");
 const syncStart = glue.indexOf("function initSync(", loadStart);
-const asyncStart = glue.indexOf("async function __wbg_init(", syncStart);
+const asyncStart = glue.indexOf("let __wbg_init_promise;", syncStart);
 if (loadStart < 0 || syncStart < 0 || asyncStart < 0) throw new Error("Unexpected wasm-bindgen glue shape");
 glue = glue.slice(0, loadStart) + glue.slice(syncStart, asyncStart) + "export { initSync };\n";
 fs.writeFileSync(path.join(out, "formualizer_engine.mjs"), glue);
