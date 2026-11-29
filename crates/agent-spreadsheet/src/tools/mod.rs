@@ -6514,27 +6514,106 @@ pub struct ExecuteManifestResponse {
     pub outputs: serde_json::Value,
 }
 
+#[cfg(feature = "cli")]
+#[derive(Clone, Copy)]
+pub(crate) enum ManifestCyclePolicy {
+    Workbook,
+    Error,
+    Iterate(Option<std::num::NonZeroU32>),
+}
+
 #[cfg(all(feature = "recalc-formualizer", feature = "sheetport"))]
 pub async fn execute_manifest(
     state: impl crate::read_context::ReadContext,
     params: ExecuteManifestParams,
 ) -> Result<ExecuteManifestResponse> {
-    use formualizer::workbook::SpreadsheetReader;
     let workbook_ctx = state.open_workbook(&params.workbook_or_fork_id).await?;
-    let path = &workbook_ctx.path;
+    let workbook = load_umya_manifest_workbook(
+        &workbook_ctx.path,
+        formualizer::workbook::WorkbookConfig::ephemeral(),
+    )?;
+    execute_loaded_manifest(workbook, params)
+}
 
+#[cfg(all(feature = "recalc-formualizer", feature = "sheetport"))]
+fn load_umya_manifest_workbook(
+    path: &std::path::Path,
+    config: formualizer::workbook::WorkbookConfig,
+) -> Result<formualizer::workbook::Workbook> {
+    use formualizer::workbook::SpreadsheetReader;
     let workbook_bytes = std::fs::read(path)?;
     let adapter = formualizer::workbook::Umya3Adapter::open_bytes(workbook_bytes)
         .or_else(|_| formualizer::workbook::Umya3Adapter::open_path(path))
         .map_err(|e| anyhow!("Failed to open adapter: {}", e))?;
 
-    let workbook = formualizer::workbook::Workbook::from_reader(
+    formualizer::workbook::Workbook::from_reader(
         adapter,
         formualizer::workbook::LoadStrategy::EagerAll,
-        formualizer::workbook::WorkbookConfig::ephemeral(),
+        config,
     )
-    .map_err(|e| anyhow!("Failed to load workbook: {}", e))?;
+    .map_err(|e| anyhow!("Failed to load workbook: {}", e))
+}
 
+#[cfg(all(feature = "cli", feature = "sheetport"))]
+pub(crate) fn execute_manifest_file(
+    path: &std::path::Path,
+    params: ExecuteManifestParams,
+    policy: ManifestCyclePolicy,
+) -> Result<ExecuteManifestResponse> {
+    use formualizer::eval::engine::{CycleConfig, CyclePolicy};
+    use formualizer::workbook::{
+        LoadStrategy, NativeXlsxAdapter, SpreadsheetReader, Workbook, WorkbookConfig,
+    };
+
+    let mut config = WorkbookConfig::ephemeral();
+    if let ManifestCyclePolicy::Iterate(limit) = policy {
+        config.eval.cycle = CycleConfig::iterate(
+            limit.map_or(CyclePolicy::EXCEL_DEFAULT_MAX_ITERATIONS, |n| n.get()),
+            CyclePolicy::EXCEL_DEFAULT_MAX_CHANGE,
+        );
+    }
+
+    // Match browser WASM for workbooks that opt into iteration. The Umya reader
+    // can panic when a worksheet hyperlink covers a range.
+    let mut workbook = match NativeXlsxAdapter::open_path(path) {
+        Ok(adapter) if adapter.calc_settings().is_some_and(|settings| settings.iterate) => {
+            Workbook::from_reader(adapter, LoadStrategy::EagerAll, config)
+                .map_err(|e| anyhow!("Failed to load workbook: {}", e))?
+        }
+        _ => load_umya_manifest_workbook(path, config)?,
+    };
+
+    // from_reader applies the file's calcPr before ingest. Apply explicit
+    // policy overrides before the first calculation and preserve its delta.
+    let cycle = &mut workbook.engine_mut().config.cycle;
+    match policy {
+        ManifestCyclePolicy::Workbook | ManifestCyclePolicy::Iterate(None) => {}
+        ManifestCyclePolicy::Error => cycle.policy = CyclePolicy::Error,
+        ManifestCyclePolicy::Iterate(Some(limit)) => {
+            if let CyclePolicy::Iterate { max_iterations, .. } = &mut cycle.policy {
+                *max_iterations = limit.get();
+            }
+        }
+    }
+    execute_loaded_manifest(workbook, params)
+}
+
+#[cfg(all(feature = "cli", not(feature = "sheetport")))]
+pub(crate) fn execute_manifest_file(
+    _path: &std::path::Path,
+    _params: ExecuteManifestParams,
+    _policy: ManifestCyclePolicy,
+) -> Result<ExecuteManifestResponse> {
+    Err(anyhow!(
+        "sheetport operations require the 'recalc-formualizer' feature"
+    ))
+}
+
+#[cfg(all(feature = "recalc-formualizer", feature = "sheetport"))]
+fn execute_loaded_manifest(
+    workbook: formualizer::workbook::Workbook,
+    params: ExecuteManifestParams,
+) -> Result<ExecuteManifestResponse> {
     let manifest = formualizer::sheetport_spec::Manifest::from_yaml_str(&params.manifest_yaml)
         .map_err(|e| anyhow!("Failed to parse manifest YAML: {}", e))?;
 

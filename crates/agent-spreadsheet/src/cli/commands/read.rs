@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use crate::cli::{
     FindValueMode, FormulaSort, LabelDirectionArg, LayoutModeArg, LayoutRenderArg,
-    RangeValuesFormatArg, SheetPageFormatArg, TableReadFormat, TableSampleModeArg,
-    TraceDirectionArg,
+    RangeValuesFormatArg, SheetPageFormatArg, SheetportCycleArgs, SheetportCyclePolicyArg,
+    TableReadFormat, TableSampleModeArg, TraceDirectionArg,
 };
 use crate::model::{
     FindMode, FormulaParsePolicy, LabelDirection, LayoutMode, LayoutRender, SheetPageFormat,
@@ -862,6 +862,35 @@ pub async fn run_manifest(
     rng_seed: Option<u64>,
     freeze_volatile: bool,
 ) -> Result<Value> {
+    sheetport_run(
+        file,
+        manifest,
+        inputs_arg,
+        rng_seed,
+        freeze_volatile,
+        SheetportCycleArgs::default(),
+    )
+    .await
+}
+
+pub async fn sheetport_run(
+    file: PathBuf,
+    manifest: PathBuf,
+    inputs_arg: Option<String>,
+    rng_seed: Option<u64>,
+    freeze_volatile: bool,
+    cycle: SheetportCycleArgs,
+) -> Result<Value> {
+    let policy = match (cycle.cycle_policy, cycle.iterate_max_iterations) {
+        (Some(SheetportCyclePolicyArg::Error), Some(_)) => {
+            bail!("--iterate-max-iterations cannot be combined with --cycle-policy error");
+        }
+        (Some(SheetportCyclePolicyArg::Error), None) => tools::ManifestCyclePolicy::Error,
+        (Some(SheetportCyclePolicyArg::Iterate), limit) | (None, limit @ Some(_)) => {
+            tools::ManifestCyclePolicy::Iterate(limit)
+        }
+        (None, None) => tools::ManifestCyclePolicy::Workbook,
+    };
     let manifest_yaml = std::fs::read_to_string(&manifest).context(format!(
         "failed to read manifest from '{}'",
         manifest.display()
@@ -886,10 +915,11 @@ pub async fn run_manifest(
     }
 
     let runtime = StatelessRuntime;
-    let (state, workbook_id) = runtime.open_state_for_file(&file).await?;
+    let (_, workbook_id) = runtime.open_state_for_file(&file).await?;
+    let path = runtime.normalize_existing_file(&file)?;
 
-    let response = tools::execute_manifest(
-        state,
+    let response = tools::execute_manifest_file(
+        &path,
         tools::ExecuteManifestParams {
             workbook_or_fork_id: workbook_id,
             manifest_yaml,
@@ -897,20 +927,10 @@ pub async fn run_manifest(
             rng_seed,
             freeze_volatile,
         },
-    )
-    .await?;
+        policy,
+    )?;
 
     Ok(serde_json::to_value(response)?)
-}
-
-pub async fn sheetport_run(
-    file: PathBuf,
-    manifest: PathBuf,
-    inputs_arg: Option<String>,
-    rng_seed: Option<u64>,
-    freeze_volatile: bool,
-) -> Result<Value> {
-    run_manifest(file, manifest, inputs_arg, rng_seed, freeze_volatile).await
 }
 
 pub async fn sheetport_manifest_candidates(
