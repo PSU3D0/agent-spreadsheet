@@ -76,7 +76,7 @@ dependencies = [
  "ovba",
  "parking_lot",
  "quick-xml 0.31.0",
- "rand 0.8.5",
+ "rand 0.9.5",
  "regex",
  "reqwest",
  "schemars 1.2.1",

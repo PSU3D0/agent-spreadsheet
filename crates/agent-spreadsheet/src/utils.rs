@@ -131,7 +131,7 @@ pub fn path_to_forward_slashes(path: &Path) -> String {
 const SHORT_ID_ALPHABET: &[u8] = b"23456789abcdefghijkmnpqrstuvwxyz";
 
 pub fn make_short_random_id(prefix: &str, len: usize) -> String {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
 
     let mut out = String::with_capacity(prefix.len() + if prefix.is_empty() { 0 } else { 1 } + len);
     if !prefix.is_empty() {
@@ -140,7 +140,7 @@ pub fn make_short_random_id(prefix: &str, len: usize) -> String {
     }
 
     for _ in 0..len {
-        let idx = rng.gen_range(0..SHORT_ID_ALPHABET.len());
+        let idx = rng.random_range(0..SHORT_ID_ALPHABET.len());
         out.push(SHORT_ID_ALPHABET[idx] as char);
     }
 
