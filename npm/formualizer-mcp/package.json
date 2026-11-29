@@ -1,6 +1,6 @@
 {
   "name": "@formualizer/mcp",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "mcpName": "io.github.PSU3D0/formualizer",
   "description": "Local-first stdio MCP server for Excel (.xlsx) formula recalculation, batch editing, inspection, and dependency tracing powered by bundled Formualizer WASM.",
   "type": "module",
