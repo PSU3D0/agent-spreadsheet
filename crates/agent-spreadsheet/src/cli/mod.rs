@@ -146,6 +146,22 @@ pub enum SheetportManifestCommands {
     },
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum SheetportCyclePolicyArg {
+    Error,
+    Iterate,
+}
+
+#[derive(Debug, Default, Args)]
+pub struct SheetportCycleArgs {
+    /// Override the workbook's calculation policy.
+    #[arg(long, value_enum)]
+    cycle_policy: Option<SheetportCyclePolicyArg>,
+    /// Enable iteration and cap the number of passes per cycle.
+    #[arg(long)]
+    iterate_max_iterations: Option<std::num::NonZeroU32>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum SheetportCommands {
     #[command(about = "Manifest lifecycle helpers", subcommand)]
@@ -175,6 +191,8 @@ pub enum SheetportCommands {
         rng_seed: Option<u64>,
         #[arg(long, help = "Freeze volatile functions (e.g. NOW(), RAND())")]
         freeze_volatile: bool,
+        #[command(flatten)]
+        cycle: SheetportCycleArgs,
     },
 }
 
@@ -3190,8 +3208,9 @@ pub async fn run_command(command: Commands) -> Result<Value> {
                 inputs,
                 rng_seed,
                 freeze_volatile,
+                cycle,
             } => {
-                commands::read::sheetport_run(file, manifest, inputs, rng_seed, freeze_volatile)
+                commands::read::sheetport_run(file, manifest, inputs, rng_seed, freeze_volatile, cycle)
                     .await
             }
         },
@@ -3285,7 +3304,7 @@ pub async fn run_command(command: Commands) -> Result<Value> {
             inputs,
             rng_seed,
             freeze_volatile,
-        } => commands::read::sheetport_run(file, manifest, inputs, rng_seed, freeze_volatile).await,
+        } => commands::read::run_manifest(file, manifest, inputs, rng_seed, freeze_volatile).await,
     }
 }
 
@@ -6581,12 +6600,15 @@ mod tests {
                     inputs,
                     rng_seed,
                     freeze_volatile,
+                    cycle,
                 } => {
                     assert_eq!(file, PathBuf::from("workbook.xlsx"));
                     assert_eq!(manifest, PathBuf::from("manifest.yaml"));
                     assert_eq!(inputs.as_deref(), Some("@inputs.json"));
                     assert_eq!(rng_seed, Some(42));
                     assert!(freeze_volatile);
+                    assert!(cycle.cycle_policy.is_none());
+                    assert!(cycle.iterate_max_iterations.is_none());
                 }
                 other => panic!("unexpected sheetport command: {other:?}"),
             },
