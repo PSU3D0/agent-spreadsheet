@@ -3037,10 +3037,11 @@ fn extract_table_rows(
     };
 
     let headers = build_headers(sheet, &column_indices, header_start, header_rows_count);
-    let mut all_rows: Vec<TableRow> = Vec::new();
-    let mut total_rows: u32 = 0;
+    if data_start_row > end_row {
+        return Ok((headers, Vec::new(), 0));
+    }
 
-    for row_idx in data_start_row..=end_row {
+    let build_row = |row_idx: u32| -> TableRow {
         let mut row = BTreeMap::new();
         for (i, col_idx) in column_indices.iter().enumerate() {
             let header = headers
@@ -3050,17 +3051,79 @@ fn extract_table_rows(
             let value = sheet.cell((*col_idx, row_idx)).and_then(cell_to_value);
             row.insert(header, value);
         }
+        row
+    };
+
+    let has_filters = filters.as_ref().is_some_and(|f| !f.is_empty());
+    if !has_filters {
+        let total_rows = end_row - data_start_row + 1;
+        let total_usize = total_rows as usize;
+        if limit == 0 || offset >= total_usize {
+            return Ok((headers, Vec::new(), total_rows));
+        }
+        let selected_indices: Vec<usize> = match sample_mode {
+            SampleMode::First => {
+                let slice_end = offset.saturating_add(limit).min(total_usize);
+                (offset..slice_end).collect()
+            }
+            SampleMode::Last => {
+                let start = total_usize.saturating_sub(limit.saturating_add(offset));
+                let slice_start = start.saturating_add(offset).min(total_usize);
+                let slice_end = slice_start.saturating_add(limit).min(total_usize);
+                (slice_start..slice_end).collect()
+            }
+            SampleMode::Distributed => {
+                let mut indices = Vec::new();
+                let span = total_usize.saturating_sub(1);
+                let step = std::cmp::max(1, span / std::cmp::max(1, limit.saturating_sub(1)));
+                let mut idx = offset;
+                while idx < total_usize && indices.len() < limit {
+                    indices.push(idx);
+                    idx = idx.saturating_add(step);
+                    if idx == indices.last().copied().unwrap_or(0) {
+                        idx += 1;
+                    }
+                }
+                if indices.len() < limit {
+                    let last_idx = total_usize.saturating_sub(1);
+                    if !indices.contains(&last_idx) {
+                        indices.push(last_idx);
+                    }
+                }
+                indices
+            }
+        };
+        let rows = selected_indices
+            .into_iter()
+            .map(|rel| build_row(data_start_row + rel as u32))
+            .collect();
+        return Ok((headers, rows, total_rows));
+    }
+
+    let mut all_rows: Vec<TableRow> = Vec::new();
+    let mut total_rows: u32 = 0;
+
+    for row_idx in data_start_row..=end_row {
+        let row = build_row(row_idx);
         if !row_passes_filters(&row, filters.as_ref()) {
             continue;
         }
         total_rows += 1;
-        if matches!(sample_mode, SampleMode::First) && total_rows as usize > offset + limit {
+        if matches!(sample_mode, SampleMode::First) {
+            let ordinal = total_rows as usize - 1;
+            if ordinal >= offset && all_rows.len() < limit {
+                all_rows.push(row);
+            }
             continue;
         }
         all_rows.push(row);
     }
 
-    let rows = sample_rows(all_rows, limit, offset, sample_mode);
+    let rows = if matches!(sample_mode, SampleMode::First) {
+        all_rows
+    } else {
+        sample_rows(all_rows, limit, offset, sample_mode)
+    };
 
     Ok((headers, rows, total_rows))
 }
