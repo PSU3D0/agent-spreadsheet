@@ -9722,7 +9722,8 @@
             "type": "object"
           }
         ],
-        "title": "SheetportManifestRequest"
+        "title": "SheetportManifestRequest",
+        "type": "object"
       },
       "name": "sheetport_manifest",
       "output_schema": {
@@ -10895,7 +10896,8 @@
             "type": "object"
           }
         ],
-        "title": "InspectVbaRequest"
+        "title": "InspectVbaRequest",
+        "type": "object"
       },
       "name": "inspect_vba",
       "output_schema": {
@@ -16520,7 +16522,8 @@
             "type": "object"
           }
         ],
-        "title": "CheckpointRequest"
+        "title": "CheckpointRequest",
+        "type": "object"
       },
       "name": "checkpoint",
       "output_schema": {
@@ -16900,7 +16903,8 @@
             "type": "object"
           }
         ],
-        "title": "StagedChangeRequest"
+        "title": "StagedChangeRequest",
+        "type": "object"
       },
       "name": "staged_change",
       "output_schema": {
@@ -17417,7 +17421,8 @@
             "type": "object"
           }
         ],
-        "title": "SessionHistoryRequest"
+        "title": "SessionHistoryRequest",
+        "type": "object"
       },
       "name": "session_history",
       "output_schema": {

@@ -669,7 +669,39 @@ fn closed_schema<T: JsonSchema>() -> Value {
         .unwrap_or_default();
     inline_composed_object_refs(&mut schema, &definitions);
     close_object_schemas(&mut schema);
+    ensure_root_object_type(&mut schema);
     schema
+}
+
+/// MCP requires every tool `inputSchema` root to declare `"type": "object"`.
+/// Internally-tagged request enums emit a root `oneOf`/`anyOf` whose branches
+/// are all object schemas without a root `"type"`. Runs after `close_object_schemas`
+/// so root `additionalProperties: false` is not added alongside `oneOf` (which in
+/// JSON Schema Draft 2020-12 would reject branch properties); each branch is already closed.
+fn ensure_root_object_type(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    if object.contains_key("type") {
+        return;
+    }
+    let all_branches_are_objects = ["oneOf", "anyOf"].iter().any(|key| {
+        object
+            .get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|branches| {
+                !branches.is_empty()
+                    && branches.iter().all(|branch| {
+                        branch.as_object().is_some_and(|b| {
+                            b.get("type").and_then(Value::as_str) == Some("object")
+                                || b.contains_key("properties")
+                        })
+                    })
+            })
+    });
+    if all_branches_are_objects {
+        object.insert("type".to_string(), Value::String("object".to_string()));
+    }
 }
 // Inline compatible local object refs so closing the branch sees both the tagged
 // sibling fields and the referenced fields as one evaluated property set.
@@ -1807,6 +1839,19 @@ mod frozen_schema_tests {
         }
         let schemas: Value = serde_json::from_str(include_str!("../schema/canonical-schemas.json")).unwrap();
         assert_eq!(schemas.as_object().unwrap().len(), CANONICAL_OPERATION_NAMES.len() * 2);
+    }
+
+    #[test]
+    fn all_canonical_input_schemas_declare_root_object_type() {
+        for descriptor in REGISTRY {
+            let schema = (descriptor.input_schema)();
+            assert_eq!(
+                schema.get("type").and_then(Value::as_str),
+                Some("object"),
+                "input schema for {} must declare root type: object",
+                descriptor.name
+            );
+        }
     }
 }
 
