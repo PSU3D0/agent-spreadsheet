@@ -1013,3 +1013,57 @@ fn discoverability_write_needs_no_separator() {
         String::from_utf8_lossy(&example.stderr)
     );
 }
+
+#[tokio::test]
+async fn large_import_csv_bounds_write_diff_under_default_response_limit() {
+    let (_temp, state, resource, _fork_path, revision) = forked().await;
+    let mut csv = String::with_capacity(400_000);
+    let cols = 25usize;
+    let rows = 450usize;
+    for c in 0..cols {
+        if c > 0 {
+            csv.push(',');
+        }
+        csv.push_str(&format!("col_{c}"));
+    }
+    csv.push('\n');
+    for r in 0..rows {
+        for c in 0..cols {
+            if c > 0 {
+                csv.push(',');
+            }
+            csv.push_str(&format!("row_{r:04}_col_{c:02}_payload_text_value_12345"));
+        }
+        csv.push('\n');
+    }
+    let payload = request(
+        &resource,
+        &revision,
+        "apply",
+        true,
+        vec![json!({
+            "kind": "import_csv",
+            "sheet_name": "Sheet1",
+            "anchor": "A1",
+            "csv": csv,
+            "header": false
+        })],
+    );
+    let response = execute_operation_json(state, "write", payload)
+        .await
+        .expect("large import_csv should apply");
+    let serialized = serde_json::to_vec(&response).unwrap();
+    assert!(
+        serialized.len() < 1_000_000,
+        "write response must stay under 1,000,000-byte default limit (got {} bytes)",
+        serialized.len()
+    );
+    let diff = &response.data["diff"];
+    assert!(
+        diff["change_count"].as_u64().unwrap() >= ((rows + 1) * cols) as u64 - 10,
+        "change_count must remain exact: {diff}"
+    );
+    assert_eq!(diff["exact"], false);
+    assert_eq!(diff["precision"], "truncated_sample");
+    assert!(diff["changes"].as_array().unwrap().len() <= 200);
+}

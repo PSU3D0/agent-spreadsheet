@@ -12810,6 +12810,7 @@
                   },
                   "header": {
                     "default": false,
+                    "description": "Skip the first CSV row (omit header) when true; default false imports all rows.",
                     "type": "boolean"
                   },
                   "kind": {
