@@ -487,3 +487,82 @@ async fn read_table_resolves_excel_table_by_name() -> Result<()> {
     assert_eq!(table.total_rows, 2);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn read_table_offset_paging_slices_directly_without_full_rescan() -> Result<()> {
+    let workspace = support::TestWorkspace::new();
+    let _path = workspace.create_workbook("paged.xlsx", |book| {
+        let sheet = book.sheet_by_name_mut("Sheet1").ok().unwrap();
+        sheet.cell_mut("A1").set_value("Idx");
+        sheet.cell_mut("B1").set_value("Val");
+        for row in 2..=5001u32 {
+            sheet.cell_mut((1u32, row)).set_value_number((row - 1) as f64);
+            sheet
+                .cell_mut((2u32, row))
+                .set_value(format!("row-{}", row - 1));
+        }
+    });
+    let state = workspace.app_state();
+    let workbook_id = list_workbooks(
+        state.clone(),
+        ListWorkbooksParams {
+            slug_prefix: None,
+            folder: None,
+            path_glob: None,
+            limit: None,
+            offset: None,
+            include_paths: None,
+        },
+    )
+    .await?
+    .workbooks
+    .remove(0)
+    .workbook_id;
+
+    let page = read_table(
+        state.clone(),
+        ReadTableParams {
+            workbook_or_fork_id: workbook_id.clone(),
+            sheet_name: Some("Sheet1".into()),
+            header_row: Some(1),
+            limit: Some(3),
+            offset: Some(4990),
+            sample_mode: Some(SampleMode::First),
+            format: Some(TableOutputFormat::Json),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(page.total_rows, 5000);
+    assert_eq!(page.rows.len(), 3);
+    assert!(matches!(
+        page.rows[0].get("Val").and_then(|v| v.as_ref()),
+        Some(agent_spreadsheet_mcp::model::CellValue::Text(s)) if s == "row-4991"
+    ));
+    assert!(matches!(
+        page.rows[2].get("Val").and_then(|v| v.as_ref()),
+        Some(agent_spreadsheet_mcp::model::CellValue::Text(s)) if s == "row-4993"
+    ));
+
+    let last = read_table(
+        state,
+        ReadTableParams {
+            workbook_or_fork_id: workbook_id,
+            sheet_name: Some("Sheet1".into()),
+            header_row: Some(1),
+            limit: Some(2),
+            offset: Some(0),
+            sample_mode: Some(SampleMode::Last),
+            format: Some(TableOutputFormat::Json),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(last.total_rows, 5000);
+    assert_eq!(last.rows.len(), 2);
+    assert!(matches!(
+        last.rows[1].get("Val").and_then(|v| v.as_ref()),
+        Some(agent_spreadsheet_mcp::model::CellValue::Text(s)) if s == "row-5000"
+    ));
+    Ok(())
+}
