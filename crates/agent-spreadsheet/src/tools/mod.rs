@@ -2988,11 +2988,14 @@ fn resolve_table_target(
         .clone()
         .unwrap_or_else(|| workbook.sheet_names().first().cloned().unwrap_or_default());
 
-    if let Some(range) = explicit_range {
+    if let Some(((c1, r1), (c2, r2))) = explicit_range {
+        let metrics = workbook.get_sheet_metrics_fast(&sheet_name)?;
+        let max_col = metrics.metrics.column_count.max(1);
+        let max_row = metrics.metrics.row_count.max(1);
         return Ok(TableTarget {
             sheet_name,
             table_name: None,
-            range,
+            range: ((c1, r1), (c2.min(max_col), r2.min(max_row))),
             header_hint: None,
         });
     }
@@ -3021,6 +3024,9 @@ fn extract_table_rows(
     sample_mode: SampleMode,
 ) -> Result<(Vec<String>, Vec<TableRow>, u32)> {
     let ((start_col, start_row), (end_col, end_row)) = target.range;
+    if start_col > end_col || start_row > end_row {
+        return Ok((Vec::new(), Vec::new(), 0));
+    }
     let mut header_start = header_row.or(target.header_hint).unwrap_or(start_row);
     if header_start < start_row {
         header_start = start_row;
@@ -4598,6 +4604,10 @@ pub async fn range_values(
                 if let Some(page_size) = params.page_size {
                     row_limit = row_limit.min(page_size as usize);
                 }
+                if let Some(limit) = max_cells {
+                    let budget_rows = (limit / total_cols.max(1)).max(1);
+                    row_limit = row_limit.min(budget_rows);
+                }
 
                 let include_formula_matrix = include_formulas
                     && matches!(format, TableOutputFormat::Json | TableOutputFormat::Dense);
@@ -4844,10 +4854,27 @@ pub(crate) async fn inspect_cells_semantic(
                 )
             })?;
 
+        let range_cells = (end_row as u64 - start_row as u64 + 1)
+            .saturating_mul(end_col as u64 - start_col as u64 + 1);
+        if range_cells > detail_limit as u64 {
+            return Err(anyhow!(
+                "inspect-cells is a detail view and accepts up to {} cells per request (got {}). Narrow your selection or use sheet-page, range-values, or layout-page for broader discovery.",
+                detail_limit,
+                range_cells
+            ));
+        }
+
         for row in start_row..=end_row {
             for col in start_col..=end_col {
                 if seen.insert((col, row)) {
                     coords.push((col, row));
+                    if coords.len() > detail_limit {
+                        return Err(anyhow!(
+                            "inspect-cells is a detail view and accepts up to {} cells per request (got more than {}). Narrow your selection or use sheet-page, range-values, or layout-page for broader discovery.",
+                            detail_limit,
+                            detail_limit
+                        ));
+                    }
                 }
             }
         }
