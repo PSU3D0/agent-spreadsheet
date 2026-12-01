@@ -1408,3 +1408,61 @@ async fn canonical_catalog_outcomes_survive_later_catalog_and_document_changes()
     }
     assert_eq!(runtime.storage.load("test").await.unwrap().len(),count);
 }
+
+#[tokio::test]
+async fn snapshot_create_sheet_succeeds_with_multiple_custom_number_formats() {
+    let mut book = umya_spreadsheet::new_file();
+    let sheet = book.sheet_by_name_mut("Sheet1").ok().unwrap();
+    for (idx, fmt) in [
+        "yyyy-mm-dd hh:mm:ss",
+        "yyyy-mm-dd",
+        "h:mm:ss",
+        "#,##0.000",
+        "0.00%",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cell = sheet.cell_mut(((idx + 1) as u32, 1u32));
+        cell.set_value_number(45658.5 + idx as f64);
+        cell.style_mut()
+            .number_format_mut()
+            .set_format_code(*fmt);
+    }
+    sheet.cell_mut("A2").set_formula("A1+1");
+    let mut base = Vec::new();
+    umya_spreadsheet::writer::xlsx::write_writer(&book, &mut base).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = NativeResidentJournal::open(dir.path()).unwrap();
+    let mut session = ResidentWriteSession::from_bytes("session:test", &base).unwrap();
+
+    // Repeated snapshot writes (create_sheet) and recovery must never fail due to
+    // non-deterministic serialization of custom number formats.
+    for idx in 1..=5 {
+        let write = request(
+            &session,
+            "apply",
+            true,
+            json!([{"kind":"create_sheet","name":format!("Added{idx}")}]),
+        );
+        execute_durable_write_on_resident(
+            &mut session,
+            &journal,
+            &format!("create-{idx}"),
+            write,
+        )
+        .await
+        .expect("create_sheet should not fail with logical hash mismatch");
+    }
+
+    let records = journal.load("test").await.unwrap();
+    let mut recovered =
+        ResidentWriteSession::recover_from_records("session:test", &base, &records)
+            .expect("journal recovery should succeed deterministically");
+    let replayed = recovered.export_bytes().unwrap();
+    let book =
+        umya_spreadsheet::reader::xlsx::read_reader(std::io::Cursor::new(&replayed), true).unwrap();
+    let names: Vec<&str> = book.sheet_collection().iter().map(|s| s.name()).collect();
+    assert_eq!(names, vec!["Sheet1", "Added1", "Added2", "Added3", "Added4", "Added5"]);
+}
