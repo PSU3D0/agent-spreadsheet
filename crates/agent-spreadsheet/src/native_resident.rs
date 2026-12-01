@@ -998,8 +998,9 @@ impl NativeOwnerLane {
             }
         }
         if let Some(thread) = self.thread.take() {
-            thread
-                .join()
+            tokio::task::spawn_blocking(move || thread.join())
+                .await
+                .context("owner lane join task failed")?
                 .map_err(|_| anyhow::anyhow!("owner lane panicked"))?;
         }
         Ok(())

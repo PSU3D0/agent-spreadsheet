@@ -124,11 +124,27 @@ impl SpreadsheetServer {
     }
 
     pub async fn run_stdio(self) -> Result<()> {
-        let service = self
-            .serve(stdio())
-            .await
-            .inspect_err(|error| tracing::error!("serving error: {:?}", error))?;
-        service.waiting().await?;
+        let ct = tokio_util::sync::CancellationToken::new();
+        let service = tokio::select! {
+            result = self.serve_with_ct(stdio(), ct.clone()) => {
+                result.inspect_err(|error| tracing::error!("serving error: {:?}", error))?
+            }
+            _ = crate::shutdown_signal() => {
+                ct.cancel();
+                return Ok(());
+            }
+        };
+        let cancel = service.cancellation_token();
+        let mut waiting = Box::pin(service.waiting());
+        tokio::select! {
+            result = waiting.as_mut() => {
+                result?;
+            }
+            _ = crate::shutdown_signal() => {
+                cancel.cancel();
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(250), waiting).await;
+            }
+        }
         Ok(())
     }
 
