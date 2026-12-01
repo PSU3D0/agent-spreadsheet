@@ -2046,12 +2046,16 @@ impl ResidentWriteSession {
             ),
             self.revision(),
         );
-        if let crate::recalc::CalculationStamp::Current { coverage, .. } =
-            self.workbook.calculation_stamp()
-        {
-            Ok(view.with_evaluation_coverage(coverage.clone()))
-        } else {
-            Ok(view)
+        match self.workbook.calculation_stamp() {
+            crate::recalc::CalculationStamp::Current { coverage, .. } => {
+                Ok(view.with_evaluation_coverage(coverage.clone()))
+            }
+            crate::recalc::CalculationStamp::Dirty { .. } => {
+                let mut coverage = view.imported_evaluation_coverage();
+                coverage.freshness = crate::model::EvaluationFreshness::Stale;
+                Ok(view.with_evaluation_coverage(coverage))
+            }
+            crate::recalc::CalculationStamp::NotEvaluated { .. } => Ok(view),
         }
     }
 

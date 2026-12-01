@@ -1998,7 +1998,11 @@ fn build_page(
     header_row: u32,
 ) -> PageBuildResult {
     let max_col = sheet.highest_column();
-    let end_row = (start_row + page_size - 1).min(sheet.highest_row().max(start_row));
+    let highest_row = sheet.highest_row();
+    let end_row = start_row
+        .saturating_add(page_size)
+        .saturating_sub(1)
+        .min(highest_row);
     let column_indices = resolve_columns_with_headers(
         sheet,
         columns.as_ref(),
@@ -2020,14 +2024,16 @@ fn build_page(
     };
 
     let mut rows = Vec::new();
-    for row_idx in start_row..=end_row {
-        rows.push(build_row_snapshot(
-            sheet,
-            row_idx,
-            &column_indices,
-            include_formulas,
-            include_styles,
-        ));
+    if highest_row > 0 && start_row <= end_row {
+        for row_idx in start_row..=end_row {
+            rows.push(build_row_snapshot(
+                sheet,
+                row_idx,
+                &column_indices,
+                include_formulas,
+                include_styles,
+            ));
+        }
     }
 
     PageBuildResult { rows, header }

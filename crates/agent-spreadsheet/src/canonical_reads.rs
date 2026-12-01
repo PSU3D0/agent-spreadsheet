@@ -1557,10 +1557,42 @@ pub fn read_cells_from_view<S: crate::workbook::WorkbookReadSource>(
             let current_row = cursor
                 .as_ref()
                 .map_or((*start_row).max(1), |value| value.next_row);
+            let highest_row = workbook
+                .with_sheet(&request.sheet_name, |sheet| sheet.highest_row())
+                .map_err(|error| {
+                    canonical_error(
+                        CanonicalErrorCode::OperationFailed,
+                        operation,
+                        error.to_string(),
+                        None,
+                    )
+                })?;
             let final_row = start_row
                 .max(&1)
                 .saturating_add(*row_count)
-                .saturating_sub(1);
+                .saturating_sub(1)
+                .min(highest_row);
+            if highest_row == 0 || current_row > final_row {
+                let requested_range = format!("rows:{start_row}+{row_count}");
+                blocks.push(ReadCellsBlock {
+                    selection_index: 0,
+                    requested_range,
+                    returned_range: format!("rows:{current_row}-{}", current_row.saturating_sub(1)),
+                    row_count: 0,
+                    column_count: 0,
+                    row_indices: Some(Vec::new()),
+                    payload: rows_payload_from_snapshots(
+                        encoding,
+                        &None,
+                        &[],
+                        include_header.unwrap_or(true),
+                        include_formulas || include_styles || !request.fields.is_empty(),
+                        !request.fields.is_empty()
+                            || (matches!(encoding.row_format(), SheetPageFormat::Compact)
+                                && (include_formulas || include_styles)),
+                    ),
+                });
+            } else {
             let remaining = final_row
                 .saturating_sub(current_row)
                 .saturating_add(1)
@@ -1672,7 +1704,15 @@ pub fn read_cells_from_view<S: crate::workbook::WorkbookReadSource>(
                     })?,
                 );
             }
+            }
         }
+    }
+    let mut warnings = Vec::new();
+    if calculation.recalc_needed == Some(true) {
+        warnings.push(crate::model::Warning {
+            code: "WARN_STALE_FORMULAS".to_string(),
+            message: "Workbook was edited since the last recalculation; cached formula values may be stale. Call recalculate to refresh.".to_string(),
+        });
     }
     Ok(ReadCellsData {
         sheet_name: request.sheet_name.clone(),
@@ -1695,7 +1735,7 @@ pub fn read_cells_from_view<S: crate::workbook::WorkbookReadSource>(
                 max_payload_bytes,
             },
         },
-        warnings: Vec::new(),
+        warnings,
     })
 }
 

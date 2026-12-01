@@ -443,10 +443,10 @@ impl<'a> WorkbookContext<&'a Spreadsheet> {
 impl<S: WorkbookReadSource> WorkbookContext<S> {
     #[cfg(feature = "recalc")]
     pub(crate) fn with_evaluation_coverage(
-        self,
+        mut self,
         coverage: crate::model::EvaluationCoverage,
     ) -> Self {
-        let _ = self.imported_evaluation_coverage.set(coverage);
+        self.imported_evaluation_coverage = OnceLock::from(coverage);
         self
     }
 
@@ -521,6 +521,8 @@ impl<S: WorkbookReadSource> WorkbookContext<S> {
         crate::model::CalculationMetadata {
             state: coverage.state(),
             revision_id: self.revision_id.clone(),
+            recalc_needed: (coverage.freshness == crate::model::EvaluationFreshness::Stale)
+                .then_some(true),
         }
     }
 

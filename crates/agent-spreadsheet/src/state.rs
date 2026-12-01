@@ -176,8 +176,23 @@ impl AppState {
             .map(|coverage| crate::model::CalculationMetadata {
                 state: coverage.state(),
                 revision_id: revision_id.to_string(),
+                recalc_needed: (coverage.freshness == crate::model::EvaluationFreshness::Stale)
+                    .then_some(true),
             })
-            .unwrap_or(fallback)
+            .unwrap_or_else(|| {
+                let mut meta = fallback;
+                #[cfg(feature = "recalc")]
+                if let Some(registry) = &self.fork_registry
+                    && let Ok(fork) = registry.get_fork(workbook_id.as_str())
+                    && fork.recalc_needed
+                {
+                    meta.recalc_needed = Some(true);
+                    if meta.state != crate::model::EvaluationState::Clean {
+                        meta.state = crate::model::EvaluationState::NotEvaluated;
+                    }
+                }
+                meta
+            })
     }
 
     pub fn list_workbooks(&self, filter: WorkbookFilter) -> Result<WorkbookListResponse> {

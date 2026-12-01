@@ -1408,3 +1408,83 @@ async fn canonical_catalog_outcomes_survive_later_catalog_and_document_changes()
     }
     assert_eq!(runtime.storage.load("test").await.unwrap().len(),count);
 }
+
+#[tokio::test]
+async fn read_cells_flags_stale_calculation_after_write_and_completes_on_last_row() {
+    let mut book = umya_spreadsheet::new_file();
+    let sheet = book.sheet_by_name_mut("Sheet1").ok().unwrap();
+    sheet.cell_mut("A1").set_value("Input");
+    sheet.cell_mut("B1").set_value("Double");
+    sheet.cell_mut("C1").set_value("Err");
+    sheet.cell_mut("A2").set_value_number(10.0);
+    sheet.cell_mut("B2").set_formula("A2*2");
+    sheet.cell_mut("C2").set_formula("1/0");
+    let mut base = Vec::new();
+    umya_spreadsheet::writer::xlsx::write_writer(&book, &mut base).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let journal = NativeResidentJournal::open(dir.path()).unwrap();
+    let config = std::sync::Arc::new(
+        agent_spreadsheet::config::ServerConfig::from_args(Default::default()).unwrap(),
+    );
+    let mut runtime = agent_spreadsheet::session::ResidentSessionRuntime::new(
+        ResidentWriteSession::from_bytes("session:test", &base).unwrap(),
+        journal,
+        config,
+        serde_json::from_value(json!("session:test")).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Recalculate: calculation state is errors_found (because of C2=1/0), recalc_needed absent/false
+    let rev0 = runtime.owner.revision();
+    runtime_call(&mut runtime, "calc-1", "recalculate", json!({"expected_revision": rev0})).await;
+
+    let read_fresh = runtime_call(
+        &mut runtime,
+        "read-1",
+        "read_cells",
+        json!({"sheet_name":"Sheet1","selection":{"kind":"rows","start_row":1,"row_count":50},"format":"values"}),
+    )
+    .await;
+    assert_eq!(read_fresh.data["calculation"]["state"], "errors_found");
+    assert!(read_fresh.data["calculation"].get("recalc_needed").is_none());
+    assert_eq!(
+        read_fresh.data["page"]["complete"], true,
+        "rows selection past highest_row must complete on last row"
+    );
+    assert!(
+        read_fresh.data["page"]["next_cursor"].is_null(),
+        "must not emit next_cursor past highest_row"
+    );
+
+    // 2. Write A2 = 20 without recalculating: read_cells MUST flag stale calculation & warn
+    let rev1 = runtime.owner.revision();
+    runtime_call(
+        &mut runtime,
+        "write-1",
+        "write",
+        json!({"expected_revision": rev1, "mode": "apply", "ops": [{"kind":"set_cells","sheet_name":"Sheet1","cells":{"A2":{"kind":"value","value":20}}}]}),
+    )
+    .await;
+
+    let read_stale = runtime_call(
+        &mut runtime,
+        "read-2",
+        "read_cells",
+        json!({"sheet_name":"Sheet1","selection":{"kind":"range","ranges":["A2:B2"]},"format":"values"}),
+    )
+    .await;
+    assert_eq!(
+        read_stale.data["calculation"]["recalc_needed"], true,
+        "read_cells must report recalc_needed=true after write before recalculate"
+    );
+    assert_eq!(
+        read_stale.data["calculation"]["state"], "not_evaluated",
+        "stale cached errors must not mask staleness as errors_found"
+    );
+    let warnings = read_stale.data["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["code"] == "WARN_STALE_FORMULAS"),
+        "read_cells must emit WARN_STALE_FORMULAS when dirty: {warnings:?}"
+    );
+}
