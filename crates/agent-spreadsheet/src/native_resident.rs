@@ -58,7 +58,12 @@ impl crate::session::ResidentArtifactSink for NativeArtifactSink {
         &self,
         request: &crate::canonical_lifecycle::ExportForkRequest,
     ) -> Result<()> {
-        crate::canonical_lifecycle::export_destination_name(&request.destination)?;
+        let name = crate::canonical_lifecycle::export_destination_name(&request.destination)?;
+        let named_target = self.workspace.join(&name);
+        ensure!(
+            named_target != self.source,
+            "invalid request: export_fork cannot overwrite source workbook"
+        );
         let metadata = fs::symlink_metadata(&self.source)
             .context("revision conflict: bound export source is unavailable")?;
         ensure!(
@@ -133,9 +138,22 @@ impl crate::session::ResidentArtifactSink for NativeArtifactSink {
             bytes.len() as u64 <= MAX_SOURCE_BYTES,
             "artifact exceeds native byte admission limit"
         );
+        let name = crate::canonical_lifecycle::export_destination_name(&request.destination)?;
+        let named_path = crate::canonical_lifecycle::persist_workspace_export(
+            &self.workspace,
+            &name,
+            &hash,
+            bytes,
+        )?;
         let path = crate::canonical_lifecycle::persist_content_artifact(&root, &hash, bytes)
             .context("artifact publication outcome unknown")?;
         // Existing identical objects also require a reconciliation file barrier.
+        private_options()
+            .read(true)
+            .open(named_path)
+            .context("workspace export file outcome unknown")?
+            .sync_all()
+            .context("workspace export file barrier outcome unknown")?;
         private_options()
             .read(true)
             .open(path)
