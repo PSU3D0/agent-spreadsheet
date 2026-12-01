@@ -49,6 +49,7 @@ impl EvaluationSource {
 #[serde(rename_all = "snake_case")]
 pub enum EvaluationFreshness {
     CurrentRevision,
+    Stale,
     Unknown,
 }
 
@@ -71,7 +72,9 @@ impl EvaluationCoverage {
     }
 
     pub fn state(&self) -> EvaluationState {
-        if self.error_formula_cells > 0 {
+        if self.freshness == EvaluationFreshness::Stale && self.formula_cells > 0 {
+            EvaluationState::NotEvaluated
+        } else if self.error_formula_cells > 0 {
             EvaluationState::ErrorsFound
         } else if self.formula_cells == 0 {
             EvaluationState::Clean
@@ -106,6 +109,8 @@ impl EvaluationCoverage {
 pub struct CalculationMetadata {
     pub state: EvaluationState,
     pub revision_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recalc_needed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
