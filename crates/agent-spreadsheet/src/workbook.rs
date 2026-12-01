@@ -606,7 +606,7 @@ impl<S: WorkbookReadSource> WorkbookContext<S> {
             let entry = self.get_sheet_metrics_fast(&name)?;
             summaries.push(SheetSummary {
                 name: name.clone(),
-                visible: sheet.sheet_state() != "hidden",
+                visible: matches!(sheet.state(), umya_spreadsheet::SheetStateValues::Visible),
                 row_count: include_bounds.then_some(entry.metrics.row_count),
                 column_count: include_bounds.then_some(entry.metrics.column_count),
                 non_empty_cells: include_bounds.then_some(entry.metrics.non_empty_cells),
