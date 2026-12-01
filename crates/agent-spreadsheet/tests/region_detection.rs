@@ -486,3 +486,55 @@ fn proper_noun_penalized_in_header_scoring() {
         "row 2 with generic headers should be preferred over row 1 with proper nouns"
     );
 }
+
+#[test]
+fn title_banner_and_blank_row_skipped_for_real_header() {
+    let workspace = support::TestWorkspace::new();
+    let path = workspace.create_workbook("banner.xlsx", |book| {
+        let sheet = book.sheet_by_name_mut("Sheet1").ok().unwrap();
+        sheet.cell_mut("A1").set_value("ACME Orders export");
+        sheet
+            .cell_mut("A2")
+            .set_value("Generated nightly. Do not edit.");
+        // Row 3 intentionally blank
+        let headers = [
+            "OrderID", "Date", "Customer", "Region", "Product", "Qty", "Revenue",
+        ];
+        for (idx, h) in headers.iter().enumerate() {
+            sheet.cell_mut(((idx + 1) as u32, 4u32)).set_value(*h);
+        }
+        for r in 5..=20u32 {
+            sheet.cell_mut((1, r)).set_value_number((1000 + r) as f64);
+            sheet.cell_mut((2, r)).set_value("2026-01-01");
+            sheet.cell_mut((3, r)).set_value(format!("Cust {r}"));
+            sheet.cell_mut((4, r)).set_value("Erbil");
+            sheet.cell_mut((5, r)).set_value("Widget");
+            sheet.cell_mut((6, r)).set_value_number(3.0);
+            sheet.cell_mut((7, r)).set_value_number(150.0);
+        }
+    });
+
+    let config = Arc::new(workspace.config());
+    let ctx = WorkbookContext::load(&config, &path).expect("load");
+    let regions = ctx
+        .get_sheet_metrics("Sheet1")
+        .expect("metrics")
+        .detected_regions();
+    assert!(!regions.is_empty());
+    let table_region = regions
+        .iter()
+        .max_by_key(|r| r.row_count)
+        .expect("primary table region");
+    assert_eq!(
+        table_region.header_row,
+        Some(4),
+        "expected row 4 header after 2 title rows + blank row, got {:?}",
+        table_region
+    );
+    assert_eq!(
+        table_region.headers,
+        vec![
+            "OrderID", "Date", "Customer", "Region", "Product", "Qty", "Revenue"
+        ]
+    );
+}

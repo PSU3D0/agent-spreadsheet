@@ -2997,14 +2997,23 @@ fn resolve_table_target(
         });
     }
 
-    let metrics = workbook.get_sheet_metrics_fast(&sheet_name)?;
+    let metrics = workbook.get_sheet_metrics(&sheet_name)?;
     let end_col = metrics.metrics.column_count.max(1);
     let end_row = metrics.metrics.row_count.max(1);
+    let header_hint = if params.header_rows.is_none() {
+        metrics
+            .detected_regions()
+            .iter()
+            .max_by_key(|region| region.row_count)
+            .and_then(|region| region.header_row)
+    } else {
+        None
+    };
     Ok(TableTarget {
         sheet_name,
         table_name: None,
         range: ((1, 1), (end_col, end_row)),
-        header_hint: None,
+        header_hint,
     })
 }
 
