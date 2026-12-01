@@ -106,6 +106,33 @@ pub async fn run_server(config: ServerConfig) -> Result<()> {
     }
 }
 
+pub(crate) async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::warn!(?error, "ctrl_c listener exited unexpectedly");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(error) => {
+                tracing::warn!(?error, "SIGTERM listener failed to register");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => tracing::info!("SIGINT received; shutting down"),
+        _ = terminate => tracing::info!("SIGTERM received; shutting down"),
+    }
+}
+
 async fn run_stream_http_transport(config: Arc<ServerConfig>, state: Arc<AppState>) -> Result<()> {
     let bind_addr = config.http_bind_address;
     let router = http_app(state);
@@ -119,7 +146,11 @@ async fn run_stream_http_transport(config: Arc<ServerConfig>, state: Arc<AppStat
         "listening"
     );
 
-    let server_future = axum::serve(listener, router).into_future();
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let signal_shutdown = shutdown.clone();
+    let server_future = axum::serve(listener, router)
+        .with_graceful_shutdown(async move { signal_shutdown.cancelled().await })
+        .into_future();
     tokio::pin!(server_future);
 
     tokio::select! {
@@ -128,24 +159,20 @@ async fn run_stream_http_transport(config: Arc<ServerConfig>, state: Arc<AppStat
             result.map_err(anyhow::Error::from)?;
             return Ok(());
         }
-        ctrl = tokio::signal::ctrl_c() => {
-            match ctrl {
-                Ok(_) => tracing::info!("shutdown signal received"),
-                Err(error) => tracing::warn!(?error, "ctrl_c listener exited unexpectedly"),
-            };
+        _ = shutdown_signal() => {
+            shutdown.cancel();
         }
     }
 
-    if timeout(Duration::from_secs(5), server_future.as_mut())
-        .await
-        .is_err()
-    {
-        tracing::warn!("forcing http transport shutdown after timeout");
-        return Ok(());
+    match timeout(Duration::from_secs(5), server_future.as_mut()).await {
+        Ok(result) => {
+            result.map_err(anyhow::Error::from)?;
+            tracing::info!("http transport stopped");
+        }
+        Err(_) => {
+            tracing::warn!("forcing http transport shutdown after timeout");
+        }
     }
-
-    server_future.as_mut().await.map_err(anyhow::Error::from)?;
-    tracing::info!("http transport stopped");
     Ok(())
 }
 

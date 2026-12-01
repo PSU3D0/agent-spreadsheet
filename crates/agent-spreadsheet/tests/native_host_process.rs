@@ -2441,3 +2441,75 @@ async fn actual_cli_canonical_creation_keeps_owner_and_original_outcome() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_fast_path_succeeds_while_bootstrap_lock_held() {
+    use fs2::FileExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root_dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host_root = provision_root(&root_dir.path().canonicalize().unwrap(), "host").unwrap();
+    let (_host, _client) = spawn_host(env!("CARGO_BIN_EXE_asp"), &host_root).await;
+
+    // Hold bootstrap.lock exclusively to simulate a contended/stalled bootstrapper.
+    let lock_path = host_root.join("bootstrap.lock");
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    lock_file.lock_exclusive().unwrap();
+
+    // Connecting to an already-live resident host must use the discover+ping
+    // fast path rather than blocking on bootstrap.lock.
+    let connected = tokio::time::timeout(
+        Duration::from_secs(2),
+        NativeHostClient::connect(&host_root),
+    )
+    .await
+    .expect("connect blocked on bootstrap.lock even though host is alive")
+    .expect("connect fast path failed");
+    connected.ping().await.unwrap();
+    drop(lock_file);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resident_host_exits_cleanly_on_sigterm_and_cleans_discovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root_dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(root_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let host_root = provision_root(&root_dir.path().canonicalize().unwrap(), "host").unwrap();
+    let (mut owned, _client) = spawn_host(env!("CARGO_BIN_EXE_asp"), &host_root).await;
+    assert!(host_root.join("discovery.json").exists());
+
+    let pid = owned.child.id().to_string();
+    let kill = Command::new("kill")
+        .args(["-TERM", &pid])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill.success());
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = owned.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "resident host did not exit within 3s of SIGTERM"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        status.success(),
+        "resident host should exit cleanly (code 0) on SIGTERM, got: {status}"
+    );
+    assert!(
+        !host_root.join("discovery.json").exists(),
+        "graceful SIGTERM shutdown must remove discovery.json"
+    );
+}

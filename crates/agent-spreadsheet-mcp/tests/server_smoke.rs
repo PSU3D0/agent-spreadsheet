@@ -197,3 +197,80 @@ async fn disabled_tools_return_invalid_request() -> Result<()> {
 
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn stdio_server_exits_cleanly_on_sigterm_while_stdin_stays_open() -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let workspace = support::TestWorkspace::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agent-spreadsheet-mcp"))
+        .args([
+            "--workspace-root",
+            workspace.root().to_str().unwrap(),
+            "--transport",
+            "stdio",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // Complete MCP initialize handshake so the server is inside service.waiting().
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": { "name": "sigterm-test", "version": "0" }
+            }
+        })
+    )?;
+    stdin.flush()?;
+    let mut init_reply = String::new();
+    stdout.read_line(&mut init_reply)?;
+    assert!(init_reply.contains("\"id\":1"), "unexpected init reply: {init_reply}");
+    writeln!(
+        stdin,
+        "{}",
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        })
+    )?;
+    stdin.flush()?;
+
+    // Keep stdin open (do NOT drop it) and send SIGTERM.
+    let pid = child.id().to_string();
+    let kill = Command::new("kill").args(["-TERM", &pid]).status()?;
+    assert!(kill.success());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("MCP stdio server did not exit within 3s of SIGTERM while stdin remained open");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    drop(stdin);
+    assert!(
+        status.success(),
+        "MCP stdio server should exit cleanly (code 0) on SIGTERM, got: {status}"
+    );
+    Ok(())
+}

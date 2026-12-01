@@ -197,6 +197,35 @@ mod authority_tests {
         adapter.max_cells = Some(config.max_cells.unwrap_or(0) + 1);
         assert!(!same_resident_authority(&config, &adapter).unwrap());
     }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn connect_times_out_when_bootstrap_lock_is_held_without_live_host() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = provision_root(&dir.path().canonicalize().unwrap(), "host").unwrap();
+        let lock_path = root.join("bootstrap.lock");
+        let lock = private_options()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock.lock_exclusive().unwrap();
+
+        let err = NativeHostClient::connect_with_lock_timeout(&root, Duration::from_millis(120))
+            .await
+            .err()
+            .expect("expected timeout error when bootstrap.lock is held");
+        assert!(
+            err.to_string()
+                .contains("timed out after 120ms waiting for native host bootstrap lock"),
+            "unexpected error: {err:#}"
+        );
+        drop(lock);
+    }
 }
 
 /// Transport presentation is adapter-owned, not workbook authority. Keep every
@@ -281,13 +310,35 @@ impl crate::execution_context::ExecutionContext for NativeCreationContext<'_> {
         &mut self,
         _request: crate::canonical_lifecycle::ListForksRequest,
     ) -> Result<crate::canonical_lifecycle::ListForksData> {
-        // Prevent activation/detach races while selecting the catalog owner.
-        let _admission = self.host.owner_admission.lock().await;
+        // Snapshot catalog ownership under admission without holding the global
+        // mutex across per-lane awaits or journal replays.
+        let snapshot = {
+            let _admission = self.host.owner_admission.lock().await;
+            let owners = self.host.owners.lock().await;
+            self.host
+                .bindings
+                .catalog_resources()?
+                .into_iter()
+                .map(|resource| {
+                    let lane = owners.get(&resource).cloned();
+                    (resource, lane)
+                })
+                .collect::<Vec<_>>()
+        };
         let mut forks = Vec::new();
-        for resource in self.host.bindings.catalog_resources()? {
-            let lane = self.host.owners.lock().await.get(&resource).cloned();
+        for (resource, lane) in snapshot {
             let descriptor = match lane {
-                Some(lane) => lane.catalog_descriptor().await?,
+                Some(lane) => match lane.catalog_descriptor().await {
+                    Ok(descriptor) => descriptor,
+                    Err(error) => {
+                        let still_owned = self.host.owners.lock().await.contains_key(&resource);
+                        if !still_owned || lane.is_closed() {
+                            self.host.bindings.inactive_descriptor(&resource).await?
+                        } else {
+                            return Err(error);
+                        }
+                    }
+                },
                 None => self.host.bindings.inactive_descriptor(&resource).await?,
             };
             if let Some(descriptor) = descriptor {
@@ -307,6 +358,39 @@ impl crate::execution_context::ExecutionContext for NativeCreationContext<'_> {
             || request.resource_id.as_str().starts_with("session:")
         {
             Some(self.host.owner(request.resource_id.as_str()).await?)
+        } else {
+            None
+        };
+        // Capture child base outside owner_admission so a busy parent lane does
+        // not stall unrelated host admission operations.
+        let parent_base = if let Some(parent) = parent {
+            ensure!(
+                !self.host.closing.load(std::sync::atomic::Ordering::Acquire),
+                "host closing; creation not admitted"
+            );
+            if let Some(response) = self
+                .host
+                .bindings
+                .creation_outcome(self.request_id, &request)
+                .await?
+            {
+                return Ok(serde_json::from_value(response.data)?);
+            }
+            self.host.prune_closed_lanes().await;
+            ensure!(
+                self.host.owners.lock().await.len() < MAX_OWNERS,
+                "owner capacity reached; creation not admitted"
+            );
+            let binding = self.host.bindings.binding(request.resource_id.as_str())?;
+            ensure!(
+                serde_json::to_value(&binding.config)?
+                    == serde_json::to_value(self.files.config().as_ref())?,
+                "parent configuration differs from pinned host authority"
+            );
+            let bytes = parent
+                .capture_fork_base(request.expected_revision.clone())
+                .await?;
+            Some((binding, bytes))
         } else {
             None
         };
@@ -330,16 +414,7 @@ impl crate::execution_context::ExecutionContext for NativeCreationContext<'_> {
             self.host.owners.lock().await.len() < MAX_OWNERS,
             "owner capacity reached; creation not admitted"
         );
-        if let Some(parent) = parent {
-            let binding = self.host.bindings.binding(request.resource_id.as_str())?;
-            ensure!(
-                serde_json::to_value(&binding.config)?
-                    == serde_json::to_value(self.files.config().as_ref())?,
-                "parent configuration differs from pinned host authority"
-            );
-            let bytes = parent
-                .capture_fork_base(request.expected_revision.clone())
-                .await?;
+        if let Some((binding, bytes)) = parent_base {
             let resource =
                 NativeBindings::creation_resource(self.request_id, &request.resource_id)?;
             let (lane, response) = self
@@ -544,12 +619,22 @@ async fn handle(
             HostRequest::Shutdown => { state.shutdown.notify_one(); Ok(json!({"shutting_down":true})) }
             HostRequest::Detach { resource_id } => {
                 let _admission = state.owner_admission.lock().await;
-                let mut owners = state.owners.lock().await;
-                if let Some(lane) = owners.remove(&resource_id) {
-                    match Arc::try_unwrap(lane) {
-                        Ok(lane) => lane.detach().await?,
-                        Err(lane) => { owners.insert(resource_id, lane); bail!("owner has active clients; detach not admitted"); }
+                let lane_to_detach = {
+                    let mut owners = state.owners.lock().await;
+                    if let Some(lane) = owners.remove(&resource_id) {
+                        match Arc::try_unwrap(lane) {
+                            Ok(lane) => Some(lane),
+                            Err(lane) => {
+                                owners.insert(resource_id, lane);
+                                bail!("owner has active clients; detach not admitted");
+                            }
+                        }
+                    } else {
+                        None
                     }
+                };
+                if let Some(lane) = lane_to_detach {
+                    lane.detach().await?;
                 }
                 Ok(json!({"detached":true}))
             }
@@ -694,6 +779,14 @@ async fn handle(
     }
 }
 
+/// Fast argv check so CLI entrypoints can choose a multi-thread runtime before
+/// entering [`run_if_requested`].
+pub fn is_host_invocation() -> bool {
+    std::env::args_os()
+        .nth(1)
+        .is_some_and(|value| value == HOST_ARGUMENT)
+}
+
 /// Called before any CLI/MCP argv parser. All shipped entrypoints embed this
 /// function; standalone MCP does not search for or spawn an adjacent CLI.
 pub async fn run_if_requested() -> Result<bool> {
@@ -707,6 +800,27 @@ pub async fn run_if_requested() -> Result<bool> {
     );
     serve(PathBuf::from(&args[2])).await?;
     Ok(true)
+}
+
+async fn process_shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {}
+        _ = terminate => {}
+    }
 }
 
 pub async fn serve(root: PathBuf) -> Result<()> {
@@ -762,8 +876,14 @@ pub async fn serve(root: PathBuf) -> Result<()> {
             admission,
         ))
         .with_state(state.clone());
+    let graceful_shutdown = shutdown.clone();
     axum::serve(listener, app)
-        .with_graceful_shutdown(async move { shutdown.notified().await })
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = graceful_shutdown.notified() => {}
+                _ = process_shutdown_signal() => {}
+            }
+        })
         .await?;
     // Detached accepted cold creation may outlive its HTTP receiver. Fence new
     // admission and wait for its publication before releasing the lifetime lock.
@@ -779,7 +899,9 @@ pub async fn serve(root: PathBuf) -> Result<()> {
             Err(_) => bail!("host shutdown retained a live lane"),
         }
     }
-    fs::remove_file(discovery_path)?;
+    if discovery_path.try_exists()? {
+        fs::remove_file(discovery_path)?;
+    }
     sync_directory(&root)?;
     drop(lock);
     Ok(())
@@ -793,8 +915,22 @@ pub struct NativeHostClient {
     discovery: Discovery,
 }
 impl NativeHostClient {
+    const BOOTSTRAP_LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+
     pub async fn connect(root: &Path) -> Result<Self> {
+        Self::connect_with_lock_timeout(root, Self::BOOTSTRAP_LOCK_TIMEOUT).await
+    }
+
+    async fn connect_with_lock_timeout(root: &Path, lock_timeout: Duration) -> Result<Self> {
         check_private(root, true)?;
+        // Fast path: if an already-live, authenticated resident host responds,
+        // avoid touching bootstrap.lock so concurrent calls do not serialize or
+        // wedge blocking threads on flock.
+        if let Ok(client) = Self::discover(root) {
+            if client.ping().await.is_ok() {
+                return Ok(client);
+            }
+        }
         let lock_path = root.join("bootstrap.lock");
         let lock = private_options()
             .create(true)
@@ -802,12 +938,32 @@ impl NativeHostClient {
             .write(true)
             .open(&lock_path)?;
         check_private(&lock_path, false)?;
-        // The bootstrap lock is acquired on a blocking worker, not the runtime.
-        let lock = tokio::task::spawn_blocking(move || -> Result<_> {
-            lock.lock_exclusive()?;
-            Ok(lock)
-        })
-        .await??;
+        let contended_os_error = fs2::lock_contended_error().raw_os_error();
+        let deadline = tokio::time::Instant::now() + lock_timeout;
+        let lock = loop {
+            match lock.try_lock_exclusive() {
+                Ok(()) => break lock,
+                Err(error)
+                    if (error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == contended_os_error)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == contended_os_error =>
+                {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "timed out after {}ms waiting for native host bootstrap lock",
+                            lock_timeout.as_millis()
+                        )
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
         if let Ok(client) = Self::discover(root) {
             if client.ping().await.is_ok() {
                 return Ok(client);
