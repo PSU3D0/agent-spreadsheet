@@ -121,6 +121,12 @@ async fn live_json_rpc_projects_every_available_canonical_descriptor() -> Result
         let mut canonical_schema = (descriptor.input_schema)();
         canonical_schema.as_object_mut().unwrap().remove("title");
         assert_eq!(tool.schema_as_json_value(), canonical_schema);
+        assert_eq!(
+            tool.input_schema.get("type").and_then(|v| v.as_str()),
+            Some("object"),
+            "{} inputSchema root must declare type: object for MCP clients",
+            tool.name
+        );
         assert!(
             tool.output_schema.is_none(),
             "output schema must stay stripped"
@@ -249,13 +255,11 @@ async fn live_json_rpc_projects_every_available_canonical_descriptor() -> Result
         tools.len(),
         list_bytes
     );
-    // Budget raised from 71 KiB in 5004: `screenshot_sheet` gained an optional
-    // `backend` input and an additive `renderer` / `fidelity` / `warnings` /
-    // `calculation` output block, which costs about 2.5 KiB of schema across
-    // the whole projection. Structured fidelity warnings are the point of the
-    // ticket; the budget still holds the projection under 72 KiB.
+    // Budget raised from 71 KiB in 5004 (`screenshot_sheet` fidelity/warnings)
+    // and to 73 KiB (+80 B) when adding required root `"type": "object"` to
+    // the 5 internally-tagged union tool schemas for MCP client compatibility.
     assert!(
-        list_bytes < 72 * 1024,
+        list_bytes < 73 * 1024,
         "canonical tools/list projection is {list_bytes} bytes"
     );
 
