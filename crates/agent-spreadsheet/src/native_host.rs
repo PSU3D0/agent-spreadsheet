@@ -133,6 +133,7 @@ impl HostState {
 
     async fn configure(&self, mut proposed: ServerConfig) -> Result<Arc<ServerConfig>> {
         proposed.workspace_root = proposed.workspace_root.canonicalize()?;
+        normalize_resident_config_paths(&mut proposed);
         let mut config = self.config.lock().await;
         let path = self.root.join("config.json");
         let existing = match config.as_ref() {
@@ -197,6 +198,69 @@ mod authority_tests {
         adapter.max_cells = Some(config.max_cells.unwrap_or(0) + 1);
         assert!(!same_resident_authority(&config, &adapter).unwrap());
     }
+
+    #[test]
+    fn relative_workspace_derived_paths_match_canonical_resident_authority() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let canonical_ws = ws.canonicalize().unwrap();
+
+        let mut legacy_pinned = ServerConfig::from_args(crate::config::CliArgs {
+            workspace_root: Some(canonical_ws.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        // Simulate a legacy config.json created when --workspace-root ws was relative
+        legacy_pinned.screenshot_dir = PathBuf::from("ws/screenshots");
+
+        let absolute_proposed = ServerConfig::from_args(crate::config::CliArgs {
+            workspace_root: Some(canonical_ws.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            absolute_proposed.screenshot_dir,
+            canonical_ws.join("screenshots")
+        );
+        assert!(same_resident_authority(&legacy_pinned, &absolute_proposed).unwrap());
+    }
+}
+
+fn normalize_resident_config_paths(config: &mut ServerConfig) {
+    if let Ok(canonical) = fs::canonicalize(&config.workspace_root) {
+        config.workspace_root = canonical;
+    }
+    if !config.screenshot_dir.is_absolute() {
+        if let Ok(canonical) = fs::canonicalize(&config.screenshot_dir) {
+            config.screenshot_dir = canonical;
+        } else if let (Some(parent), Some(name)) = (
+            config.screenshot_dir.parent(),
+            config.screenshot_dir.file_name(),
+        ) {
+            if let Ok(canonical_parent) = fs::canonicalize(parent) {
+                config.screenshot_dir = canonical_parent.join(name);
+            } else if parent.as_os_str().is_empty()
+                || parent == Path::new(".")
+                || config.workspace_root.file_name() == parent.file_name()
+            {
+                config.screenshot_dir = config.workspace_root.join(name);
+            } else {
+                config.screenshot_dir = config.workspace_root.join(&config.screenshot_dir);
+            }
+        } else {
+            config.screenshot_dir = config.workspace_root.join(&config.screenshot_dir);
+        }
+    }
+    if let Some(single) = config.single_workbook.as_mut()
+        && !single.is_absolute()
+    {
+        if let Ok(canonical) = fs::canonicalize(&*single) {
+            *single = canonical;
+        } else {
+            *single = config.workspace_root.join(&*single);
+        }
+    }
 }
 
 /// Transport presentation is adapter-owned, not workbook authority. Keep every
@@ -204,27 +268,30 @@ mod authority_tests {
 /// Enabled tools, legacy registration and response policy are enforced by the
 /// requesting MCP adapter, never inherited as authority from another adapter.
 fn same_resident_authority(existing: &ServerConfig, proposed: &ServerConfig) -> Result<bool> {
+    let mut normalized_existing = existing.clone();
+    normalize_resident_config_paths(&mut normalized_existing);
     let mut comparable = proposed.clone();
-    comparable.transport = existing.transport;
-    comparable.http_bind_address = existing.http_bind_address;
-    comparable.output_profile = existing.output_profile;
-    comparable.tool_timeout_ms = existing.tool_timeout_ms;
-    comparable.max_response_bytes = existing.max_response_bytes;
-    comparable.enabled_tools = existing.enabled_tools.clone();
-    comparable.slim_surface = existing.slim_surface;
-    comparable.vba_enabled = existing.vba_enabled;
+    normalize_resident_config_paths(&mut comparable);
+    comparable.transport = normalized_existing.transport;
+    comparable.http_bind_address = normalized_existing.http_bind_address;
+    comparable.output_profile = normalized_existing.output_profile;
+    comparable.tool_timeout_ms = normalized_existing.tool_timeout_ms;
+    comparable.max_response_bytes = normalized_existing.max_response_bytes;
+    comparable.enabled_tools = normalized_existing.enabled_tools.clone();
+    comparable.slim_surface = normalized_existing.slim_surface;
+    comparable.vba_enabled = normalized_existing.vba_enabled;
     // Native residents always retain Formualizer; Auto resolves to that same
     // evaluator here. Never equate an explicit alternative engine with it.
     if matches!(
-        existing.recalc_backend,
+        normalized_existing.recalc_backend,
         crate::config::RecalcBackendKind::Auto | crate::config::RecalcBackendKind::Formualizer
     ) && matches!(
-        proposed.recalc_backend,
+        comparable.recalc_backend,
         crate::config::RecalcBackendKind::Auto | crate::config::RecalcBackendKind::Formualizer
     ) {
-        comparable.recalc_backend = existing.recalc_backend;
+        comparable.recalc_backend = normalized_existing.recalc_backend;
     }
-    Ok(serde_json::to_value(existing)? == serde_json::to_value(comparable)?)
+    Ok(serde_json::to_value(&normalized_existing)? == serde_json::to_value(&comparable)?)
 }
 
 // Host policy only: source binding, publication and owner admission. The shared
@@ -333,8 +400,7 @@ impl crate::execution_context::ExecutionContext for NativeCreationContext<'_> {
         if let Some(parent) = parent {
             let binding = self.host.bindings.binding(request.resource_id.as_str())?;
             ensure!(
-                serde_json::to_value(&binding.config)?
-                    == serde_json::to_value(self.files.config().as_ref())?,
+                same_resident_authority(&binding.config, self.files.config().as_ref())?,
                 "parent configuration differs from pinned host authority"
             );
             let bytes = parent
@@ -628,7 +694,7 @@ async fn handle(
                 };
                 if state.root.join("config.json").try_exists()? {
                     let pinned = state.configuration().await?;
-                    if serde_json::to_value(&binding.config)? != serde_json::to_value(pinned.as_ref())? {
+                    if !same_resident_authority(&binding.config, pinned.as_ref())? {
                         return Ok(recovery_error(&operation, anyhow::anyhow!("resource configuration differs from pinned host authority")));
                     }
                 }

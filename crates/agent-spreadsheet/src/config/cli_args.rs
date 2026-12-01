@@ -89,7 +89,7 @@ impl ServerConfig {
 
         let single_workbook = cli_single_workbook.or(file_single_workbook);
 
-        let workspace_root = cli_workspace_root
+        let raw_workspace_root = cli_workspace_root
             .or(file_workspace_root)
             .or_else(|| {
                 single_workbook.as_ref().and_then(|path| {
@@ -101,6 +101,7 @@ impl ServerConfig {
                 })
             })
             .unwrap_or_else(|| PathBuf::from("."));
+        let workspace_root = std::fs::canonicalize(&raw_workspace_root).unwrap_or(raw_workspace_root);
 
         let screenshot_dir = cli_screenshot_dir
             .or(file_screenshot_dir)
