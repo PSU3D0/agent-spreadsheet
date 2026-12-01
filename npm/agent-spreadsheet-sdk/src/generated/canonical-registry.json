@@ -8677,6 +8677,12 @@
                   "null"
                 ]
               },
+              "max_date": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
               "mean": {
                 "format": "double",
                 "type": [
@@ -8688,6 +8694,12 @@
                 "format": "double",
                 "type": [
                   "number",
+                  "null"
+                ]
+              },
+              "min_date": {
+                "type": [
+                  "string",
                   "null"
                 ]
               },
