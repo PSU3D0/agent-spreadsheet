@@ -542,6 +542,42 @@ pub(crate) fn persist_content_artifact(root: &Path, sha256: &str, contents: &[u8
     Ok(target)
 }
 
+pub(crate) fn persist_workspace_export(
+    workspace_root: &Path,
+    name: &str,
+    sha256: &str,
+    contents: &[u8],
+) -> Result<PathBuf> {
+    let workspace_root = workspace_root.canonicalize()?;
+    let target = workspace_root.join(name);
+    if target.parent() != Some(workspace_root.as_path()) {
+        bail!("invalid request: destination escapes workspace");
+    }
+    match fs::symlink_metadata(&target) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                bail!("invalid request: destination is not a regular file");
+            }
+            if metadata.len() != contents.len() as u64 || hash_file_sha256_hex(&target)? != sha256 {
+                bail!("invalid request: destination already exists with different content: {name}");
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let mut temporary = crate::hostfs::NamedTempFile::new_in(&workspace_root)?;
+            temporary.write_all(contents)?;
+            temporary.as_file().sync_all()?;
+            if let Err(error) = temporary.persist_noclobber(&target) {
+                if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                    return persist_workspace_export(&workspace_root, name, sha256, contents);
+                }
+                return Err(error.error.into());
+            }
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(target)
+}
+
 pub(crate) fn export_destination_name(destination: &ExportDestination) -> Result<String> {
     let ExportDestination::Workspace { name } = destination;
     let safe = crate::security::sanitize_filename_component(name);
@@ -574,7 +610,15 @@ pub fn export_fork(state: Arc<AppState>, request: ExportForkRequest) -> Result<E
         }
         let bytes = contents.len() as u64;
         let artifact_id = format!("artifact-{sha256}");
+        let workspace_canonical = workspace_root.canonicalize()?;
+        let named_target = workspace_canonical.join(&name);
+        if let Ok(base_canonical) = fork.base_path.canonicalize()
+            && named_target == base_canonical
+        {
+            bail!("invalid request: export_fork cannot overwrite source workbook");
+        }
         let root = artifact_root(&workspace_root)?;
+        persist_workspace_export(&workspace_canonical, &name, &sha256, &contents)?;
         let path = persist_content_artifact(&root, &sha256, &contents)?;
         registry.register_artifact(
             artifact_id.clone(),

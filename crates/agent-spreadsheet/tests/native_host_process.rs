@@ -1780,6 +1780,15 @@ async fn actual_cli_canonical_creation_keeps_owner_and_original_outcome() {
         artifact["sha256"],
         agent_spreadsheet::utils::hash_file_sha256_hex(&artifact_path).unwrap()
     );
+    let named_export = directory.path().join("immutable.xlsx");
+    assert!(
+        named_export.exists(),
+        "resident export_fork must materialize destination.name in workspace"
+    );
+    assert_eq!(
+        artifact["sha256"],
+        agent_spreadsheet::utils::hash_file_sha256_hex(&named_export).unwrap()
+    );
     let saved = umya_spreadsheet::reader::xlsx::read(&artifact_path).unwrap();
     let sheet = saved.sheet_by_name("Sheet1").ok().unwrap();
     assert_eq!(sheet.cell("A1").unwrap().value(), "7");

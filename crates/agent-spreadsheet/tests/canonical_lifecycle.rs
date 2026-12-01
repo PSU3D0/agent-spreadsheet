@@ -239,6 +239,31 @@ async fn fork_discovery_and_export_are_portable_and_path_free() {
     assert_eq!(artifact.sha256, exported.data["artifact"]["sha256"]);
     assert_eq!(artifact.bytes, exported.data["artifact"]["bytes"]);
     assert!(artifact.path.exists());
+    let named_path = temp.path().join("portable.xlsx");
+    assert!(
+        named_path.exists(),
+        "export_fork must materialize destination.name in workspace"
+    );
+    assert_eq!(
+        agent_spreadsheet::utils::hash_file_sha256_hex(&named_path).unwrap(),
+        artifact.sha256
+    );
+    let existing = temp.path().join("existing.xlsx");
+    std::fs::write(&existing, b"not-the-export").unwrap();
+    let overwrite_denied = execute_operation_json(
+        state.clone(),
+        "export_fork",
+        json!({
+            "resource_id":fork.as_str(),
+            "expected_revision":exported.revision_id.as_deref().unwrap(),
+            "destination":{"kind":"workspace","name":"existing.xlsx"}
+        }),
+    )
+    .await;
+    assert!(
+        overwrite_denied.is_err(),
+        "export_fork must refuse clobbering an existing file with different content"
+    );
 
     let stale = execute_operation_json(
         state.clone(),
