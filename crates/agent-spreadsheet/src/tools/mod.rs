@@ -3318,6 +3318,10 @@ fn summarize_columns(headers: &[String], rows: &[TableRow]) -> Vec<ColumnTypeSum
         let mut nulls = 0u32;
         let mut distinct_set: HashSet<String> = HashSet::new();
         let mut values: Vec<f64> = Vec::new();
+        let mut date_values: Vec<&str> = Vec::new();
+        let mut text_count = 0u32;
+        let mut bool_count = 0u32;
+        let mut error_count = 0u32;
         let mut top_counts: HashMap<String, u32> = HashMap::new();
 
         for row in rows {
@@ -3329,19 +3333,23 @@ fn summarize_columns(headers: &[String], rows: &[TableRow]) -> Vec<ColumnTypeSum
                     *top_counts.entry(key).or_default() += 1;
                 }
                 Some(Some(CellValue::Text(s))) => {
+                    text_count += 1;
                     distinct_set.insert(s.clone());
                     *top_counts.entry(s.clone()).or_default() += 1;
                 }
                 Some(Some(CellValue::Bool(b))) => {
+                    bool_count += 1;
                     let key = b.to_string();
                     distinct_set.insert(key.clone());
                     *top_counts.entry(key).or_default() += 1;
                 }
                 Some(Some(CellValue::Date(d))) => {
+                    date_values.push(d.as_str());
                     distinct_set.insert(d.clone());
                     *top_counts.entry(d.clone()).or_default() += 1;
                 }
                 Some(Some(CellValue::Error(e))) => {
+                    error_count += 1;
                     distinct_set.insert(e.clone());
                     *top_counts.entry(e.clone()).or_default() += 1;
                 }
@@ -3351,12 +3359,22 @@ fn summarize_columns(headers: &[String], rows: &[TableRow]) -> Vec<ColumnTypeSum
             }
         }
 
-        let inferred_type = if !values.is_empty() {
-            "number"
-        } else if !distinct_set.is_empty() {
-            "text"
-        } else {
-            "unknown"
+        let number_count = values.len() as u32;
+        let date_count = date_values.len() as u32;
+        let non_empty_kinds = usize::from(number_count > 0)
+            + usize::from(date_count > 0)
+            + usize::from(bool_count > 0)
+            + usize::from(text_count > 0)
+            + usize::from(error_count > 0);
+
+        let inferred_type = match non_empty_kinds {
+            0 => "unknown",
+            1 if number_count > 0 => "number",
+            1 if date_count > 0 => "date",
+            1 if bool_count > 0 => "bool",
+            1 if text_count > 0 => "text",
+            1 => "error",
+            _ => "mixed",
         }
         .to_string();
 
@@ -3367,6 +3385,8 @@ fn summarize_columns(headers: &[String], rows: &[TableRow]) -> Vec<ColumnTypeSum
         } else {
             Some(values.iter().sum::<f64>() / values.len() as f64)
         };
+        let min_date = date_values.iter().copied().min().map(str::to_string);
+        let max_date = date_values.iter().copied().max().map(str::to_string);
 
         let mut top_values: Vec<(String, u32)> = top_counts.into_iter().collect();
         top_values.sort_by(|a, b| b.1.cmp(&a.1));
@@ -3381,6 +3401,8 @@ fn summarize_columns(headers: &[String], rows: &[TableRow]) -> Vec<ColumnTypeSum
             min,
             max,
             mean,
+            min_date,
+            max_date,
         });
     }
     summaries

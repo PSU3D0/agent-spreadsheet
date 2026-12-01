@@ -268,6 +268,87 @@ async fn find_value_search_headers_only() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn table_profile_infers_dates_bools_and_mixed_columns() -> Result<()> {
+    let workspace = support::TestWorkspace::new();
+    let _path = workspace.create_workbook("dates_profile.xlsx", |book| {
+        let sheet = book.sheet_by_name_mut("Sheet1").ok().unwrap();
+        sheet.set_name("Orders");
+        sheet.cell_mut("A1").set_value("OrderID");
+        sheet.cell_mut("B1").set_value("Date");
+        sheet.cell_mut("C1").set_value("UpperDate");
+        sheet.cell_mut("D1").set_value("Active");
+        sheet.cell_mut("E1").set_value("Mixed");
+
+        // Serials: 45658 = 2025-01-01, 45800 = 2025-05-23, 46023 = 2026-01-01
+        let dates = [45800.0, 45658.0, 46023.0];
+        for (idx, serial) in dates.iter().enumerate() {
+            let row = (idx + 2) as u32;
+            sheet.cell_mut((1, row)).set_value_number((1000 + idx) as f64);
+
+            let d1 = sheet.cell_mut((2, row));
+            d1.set_value_number(*serial);
+            d1.style_mut()
+                .number_format_mut()
+                .set_format_code("yyyy-mm-dd");
+
+            let d2 = sheet.cell_mut((3, row));
+            d2.set_value_number(*serial);
+            d2.style_mut()
+                .number_format_mut()
+                .set_format_code("YYYY-MM-DD");
+
+            sheet.cell_mut((4, row)).set_value_bool(idx % 2 == 0);
+        }
+        sheet.cell_mut("E2").set_value_number(10.0);
+        sheet.cell_mut("E3").set_value("n/a");
+        sheet.cell_mut("E4").set_value_number(20.0);
+    });
+
+    let state = workspace.app_state();
+    let workbooks = list_workbooks(
+        state.clone(),
+        agent_spreadsheet_mcp::tools::ListWorkbooksParams {
+            slug_prefix: None,
+            folder: None,
+            path_glob: None,
+            limit: None,
+            offset: None,
+            include_paths: None,
+        },
+    )
+    .await?;
+    let workbook_id = workbooks.workbooks[0].workbook_id.clone();
+
+    let profile = table_profile(
+        state,
+        TableProfileParams {
+            workbook_or_fork_id: workbook_id,
+            sheet_name: Some("Orders".into()),
+            range: Some("A1:E4".into()),
+            ..Default::default()
+        },
+    )
+    .await?;
+
+    let by_name: std::collections::HashMap<&str, _> = profile
+        .column_types
+        .iter()
+        .map(|c| (c.name.as_str(), c))
+        .collect();
+
+    assert_eq!(by_name["OrderID"].inferred_type, "number");
+    assert_eq!(by_name["Date"].inferred_type, "date");
+    assert_eq!(by_name["Date"].min_date.as_deref(), Some("2025-01-01"));
+    assert_eq!(by_name["Date"].max_date.as_deref(), Some("2026-01-01"));
+    assert_eq!(by_name["UpperDate"].inferred_type, "date");
+    assert_eq!(by_name["UpperDate"].min_date.as_deref(), Some("2025-01-01"));
+    assert_eq!(by_name["UpperDate"].max_date.as_deref(), Some("2026-01-01"));
+    assert_eq!(by_name["Active"].inferred_type, "bool");
+    assert_eq!(by_name["Mixed"].inferred_type, "mixed");
+    Ok(())
+}
+
 fn build_inputs_workbook(book: &mut Spreadsheet) {
     let inputs = book.sheet_by_name_mut("Sheet1").ok().unwrap();
     inputs.set_name("Inputs");

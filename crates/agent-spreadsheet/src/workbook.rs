@@ -813,7 +813,7 @@ impl<S: WorkbookReadSource> WorkbookContext<S> {
 fn contains_date_time_token(format_code: &str) -> bool {
     let mut in_quote = false;
     let mut in_bracket = false;
-    let chars: Vec<char> = format_code.chars().collect();
+    let chars: Vec<char> = format_code.chars().map(|c| c.to_ascii_lowercase()).collect();
 
     for (i, &ch) in chars.iter().enumerate() {
         match ch {
@@ -865,7 +865,7 @@ fn is_date_formatted(cell: &umya_spreadsheet::Cell) -> bool {
     }
 
     let code = nf.format_code();
-    if code == "General" || code == "@" || code == "0" || code == "0.00" {
+    if code.eq_ignore_ascii_case("General") || code == "@" || code == "0" || code == "0.00" {
         return false;
     }
 
@@ -919,6 +919,9 @@ pub fn cell_to_value_with_date_system(
     }
     if cell.data_type() == "e" || (cell.is_formula() && is_spreadsheet_error(&raw)) {
         return Some(crate::model::CellValue::Error(raw.to_string()));
+    }
+    if cell.data_type() == "d" {
+        return Some(crate::model::CellValue::Date(raw.to_string()));
     }
     if let Ok(number) = raw.parse::<f64>() {
         if is_date_formatted(cell) {
