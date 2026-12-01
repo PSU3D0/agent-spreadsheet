@@ -123,6 +123,9 @@ impl PathWorkspaceRepository {
                 continue;
             }
             let path = entry.path();
+            if is_internal_export_artifact(&self.config.workspace_root, path) {
+                continue;
+            }
             if !has_supported_extension(&self.config.supported_extensions, path) {
                 continue;
             }
@@ -274,6 +277,28 @@ fn derive_folder(config: &Arc<ServerConfig>, path: &Path) -> Option<String> {
         .and_then(|relative| relative.parent())
         .and_then(|parent| parent.file_name())
         .map(|os| os.to_string_lossy().to_string())
+}
+
+fn is_internal_export_artifact(workspace_root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(workspace_root) else {
+        return false;
+    };
+    let mut components = relative.components();
+    let (
+        Some(std::path::Component::Normal(dir)),
+        Some(std::path::Component::Normal(file)),
+        None,
+    ) = (components.next(), components.next(), components.next())
+    else {
+        return false;
+    };
+    if dir != "artifacts" {
+        return false;
+    }
+    let Some(stem) = Path::new(file).file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    stem.len() == 64 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn has_supported_extension(allowed: &[String], path: &Path) -> bool {
