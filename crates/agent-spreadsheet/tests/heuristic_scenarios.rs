@@ -217,18 +217,9 @@ fn huge_width_sparse_sheet_caps_with_fallback_region() {
     let entry = ctx.get_sheet_metrics("Sheet1").unwrap();
     let regions = entry.detected_regions();
     assert_eq!(regions.len(), 1);
-    let total_cells = width as usize * 2;
-    let trim_cells = ((total_cells as f32) * 0.01).round() as u32;
-    let trim_cols = trim_cells / 2;
-    let start_col = 1 + trim_cols;
-    let end_col = width - trim_cols;
-    let expected_bounds = format!(
-        "{}1:{}2",
-        column_number_to_name(start_col),
-        column_number_to_name(end_col)
-    );
+    let expected_bounds = format!("A1:{}2", column_number_to_name(width));
     assert_eq!(regions[0].bounds, expected_bounds);
-    assert_eq!(regions[0].header_count, end_col - start_col + 1);
+    assert_eq!(regions[0].header_count, width);
     assert!(regions[0].headers_truncated);
     assert!(
         entry
@@ -236,6 +227,34 @@ fn huge_width_sparse_sheet_caps_with_fallback_region() {
             .iter()
             .any(|note| note.contains("Region detection capped"))
     );
+}
+
+#[test]
+fn large_dense_sheet_preserves_full_bounds_and_headers() {
+    let workspace = support::TestWorkspace::new();
+    let total_data_rows = 10_500u32;
+    let path = workspace.create_workbook("large_dense.xlsx", |book| {
+        let sheet = book.sheet_by_name_mut("Sheet1").ok().unwrap();
+        let headers = ["id", "region", "amount", "status"];
+        for (c, h) in headers.iter().enumerate() {
+            sheet.cell_mut(((c + 1) as u32, 1u32)).set_value(*h);
+        }
+        for r in 2..=(total_data_rows + 1) {
+            sheet.cell_mut((1u32, r)).set_value_number((r - 1) as f64);
+            sheet.cell_mut((2u32, r)).set_value("East");
+            sheet.cell_mut((3u32, r)).set_value_number((r as f64) * 1.5);
+            sheet.cell_mut((4u32, r)).set_value("paid");
+        }
+    });
+    let ctx = WorkbookContext::load(&workspace.config().into(), &path).unwrap();
+    let entry = ctx.get_sheet_metrics("Sheet1").unwrap();
+    let regions = entry.detected_regions();
+    assert_eq!(regions.len(), 1);
+    assert_eq!(regions[0].bounds, format!("A1:D{}", total_data_rows + 1));
+    assert_eq!(regions[0].header_row, Some(1));
+    assert_eq!(regions[0].headers, vec!["id", "region", "amount", "status"]);
+    assert!(!regions[0].headers_truncated);
+    assert_eq!(regions[0].row_count, total_data_rows + 1);
 }
 
 #[test]

@@ -1211,11 +1211,24 @@ fn trim_bounds_by_cells(
         return (default_start, default_end);
     }
 
+    // Only trim edge outliers that are sparse relative to the median occupied count
+    // (< 25%) or separated by a multi-row/col blank gap (> 2). Dense table edges stay intact.
+    let mut counts: Vec<usize> = entries.iter().map(|(_, count)| *count).collect();
+    counts.sort_unstable();
+    let median_count = counts[counts.len() / 2];
+
+    let is_outlier = |idx: usize, inward_idx: usize| -> bool {
+        let (pos, count) = entries[idx];
+        let sparse = count.saturating_mul(4) < median_count;
+        let detached = pos.abs_diff(entries[inward_idx].0) > 2;
+        sparse || detached
+    };
+
     let mut remaining = trim_cells;
     let mut start_idx = 0usize;
-    while start_idx < entries.len() {
+    while start_idx + 1 < entries.len() {
         let count = entries[start_idx].1;
-        if remaining < count {
+        if remaining < count || !is_outlier(start_idx, start_idx + 1) {
             break;
         }
         remaining -= count;
@@ -1224,9 +1237,9 @@ fn trim_bounds_by_cells(
 
     let mut remaining = trim_cells;
     let mut end_idx = entries.len();
-    while end_idx > 0 {
+    while end_idx > start_idx + 1 {
         let count = entries[end_idx - 1].1;
-        if remaining < count {
+        if remaining < count || !is_outlier(end_idx - 1, end_idx - 2) {
             break;
         }
         remaining -= count;
@@ -1329,7 +1342,9 @@ fn detect_regions(sheet: &Worksheet, metrics: &SheetMetrics) -> DetectRegionsRes
     if exceeds_caps {
         let mut result = DetectRegionsResult::default();
         if let Some(bounds) = occupancy.dense_bounds() {
-            result.regions.push(build_fallback_region(&bounds, metrics));
+            result
+                .regions
+                .push(build_fallback_region(&occupancy, &bounds, metrics));
         }
         result.notes.push(format!(
             "Region detection capped: rows {}, cols {}, occupied {}.",
@@ -1369,22 +1384,28 @@ fn detect_regions(sheet: &Worksheet, metrics: &SheetMetrics) -> DetectRegionsRes
     if regions.is_empty()
         && let Some(bounds) = occupancy.dense_bounds()
     {
-        regions.push(build_fallback_region(&bounds, metrics));
+        regions.push(build_fallback_region(&occupancy, &bounds, metrics));
         notes.push("Region detection returned no regions; fallback bounds used.".to_string());
     }
 
     DetectRegionsResult { regions, notes }
 }
 
-fn build_fallback_region(rect: &Rect, metrics: &SheetMetrics) -> crate::model::DetectedRegion {
+fn build_fallback_region(
+    occupancy: &Occupancy,
+    rect: &Rect,
+    metrics: &SheetMetrics,
+) -> crate::model::DetectedRegion {
     let kind = match metrics.classification {
         SheetClassification::Calculator => crate::model::RegionKind::Calculator,
         SheetClassification::Metadata => crate::model::RegionKind::Metadata,
         _ => crate::model::RegionKind::Data,
     };
+    let header_info = detect_headers(occupancy, rect);
     let end_col = crate::utils::column_number_to_name(rect.end_col.max(1));
     let end_cell = format!("{}{}", end_col, rect.end_row.max(1));
     let header_count = rect.end_col - rect.start_col + 1;
+    let headers_truncated = (header_info.headers.len() as u32) != header_count;
     crate::model::DetectedRegion {
         id: 0,
         bounds: format!(
@@ -1393,10 +1414,10 @@ fn build_fallback_region(rect: &Rect, metrics: &SheetMetrics) -> crate::model::D
             rect.start_row,
             end_cell
         ),
-        header_row: None,
-        headers: Vec::new(),
+        header_row: header_info.header_row,
+        headers: header_info.headers,
         header_count,
-        headers_truncated: header_count > 0,
+        headers_truncated,
         row_count: rect.end_row - rect.start_row + 1,
         classification: kind.clone(),
         region_kind: Some(kind),
