@@ -463,3 +463,32 @@ mod date_conversion {
         assert_eq!(excel_serial_to_iso(44197.999, false), "2021-01-01");
     }
 }
+
+#[test]
+fn list_summaries_reports_hidden_and_very_hidden_sheets_as_not_visible() {
+    let workspace = support::TestWorkspace::new();
+    let path = workspace.create_workbook("visibility.xlsx", |book| {
+        let visible = book.sheet_by_name_mut("Sheet1").ok().unwrap();
+        visible.set_name("Report");
+        visible.cell_mut("A1").set_value("ok");
+
+        let hidden = book.new_sheet("Hidden").expect("add Hidden");
+        hidden.set_state(umya_spreadsheet::SheetStateValues::Hidden);
+        hidden.cell_mut("A1").set_value("secret");
+
+        let very_hidden = book.new_sheet("VeryHidden").expect("add VeryHidden");
+        very_hidden.set_state(umya_spreadsheet::SheetStateValues::VeryHidden);
+        very_hidden.cell_mut("A1").set_value("top_secret");
+    });
+
+    let config = Arc::new(workspace.config());
+    let context = WorkbookContext::load(&config, &path).expect("load workbook");
+    let summaries = context.list_summaries(false).expect("list summaries");
+    let by_name: std::collections::HashMap<&str, bool> = summaries
+        .iter()
+        .map(|s| (s.name.as_str(), s.visible))
+        .collect();
+    assert_eq!(by_name.get("Report"), Some(&true));
+    assert_eq!(by_name.get("Hidden"), Some(&false));
+    assert_eq!(by_name.get("VeryHidden"), Some(&false));
+}
