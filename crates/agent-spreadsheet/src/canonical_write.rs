@@ -358,6 +358,7 @@ pub enum ImportAndHelperOp {
         sheet_name: String,
         anchor: String,
         csv: String,
+        /// Skip the first CSV row (omit header) when true; default false imports all rows.
         #[serde(default)]
         header: bool,
         #[serde(default)]
@@ -1320,16 +1321,68 @@ fn diff_bytes(before: &[u8], after: &[u8]) -> Result<WriteDiff> {
     changes_to_write_diff(changes)
 }
 
+const MAX_WRITE_DIFF_CHANGES: usize = 200;
+const MAX_WRITE_DIFF_BYTES: usize = 256 * 1024;
+
+fn bounded_write_diff(changes: Vec<Value>) -> WriteDiff {
+    let total = changes.len();
+    let mut kept = Vec::with_capacity(total.min(MAX_WRITE_DIFF_CHANGES));
+    let mut approx_bytes = 0usize;
+    let mut truncated = false;
+    for change in changes {
+        if kept.len() >= MAX_WRITE_DIFF_CHANGES {
+            truncated = true;
+            break;
+        }
+        let item_bytes = serde_json::to_vec(&change).map(|v| v.len()).unwrap_or(0);
+        if !kept.is_empty() && approx_bytes.saturating_add(item_bytes) > MAX_WRITE_DIFF_BYTES {
+            truncated = true;
+            break;
+        }
+        approx_bytes = approx_bytes.saturating_add(item_bytes);
+        kept.push(change);
+    }
+    WriteDiff {
+        change_count: total,
+        exact: !truncated,
+        precision: if truncated {
+            "truncated_sample".to_string()
+        } else {
+            "exact_baseline_to_result".to_string()
+        },
+        changes: kept,
+        effects: Vec::new(),
+    }
+}
+
 fn changes_to_write_diff(changes: Vec<crate::diff::Change>) -> Result<WriteDiff> {
-    let values = changes
-        .into_iter()
-        .map(serde_json::to_value)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let total = changes.len();
+    let mut kept = Vec::with_capacity(total.min(MAX_WRITE_DIFF_CHANGES));
+    let mut approx_bytes = 0usize;
+    let mut truncated = false;
+    for change in changes {
+        if kept.len() >= MAX_WRITE_DIFF_CHANGES {
+            truncated = true;
+            break;
+        }
+        let value = serde_json::to_value(change)?;
+        let item_bytes = serde_json::to_vec(&value).map(|v| v.len()).unwrap_or(0);
+        if !kept.is_empty() && approx_bytes.saturating_add(item_bytes) > MAX_WRITE_DIFF_BYTES {
+            truncated = true;
+            break;
+        }
+        approx_bytes = approx_bytes.saturating_add(item_bytes);
+        kept.push(value);
+    }
     Ok(WriteDiff {
-        change_count: values.len(),
-        exact: true,
-        precision: "exact_baseline_to_result".to_string(),
-        changes: values,
+        change_count: total,
+        exact: !truncated,
+        precision: if truncated {
+            "truncated_sample".to_string()
+        } else {
+            "exact_baseline_to_result".to_string()
+        },
+        changes: kept,
         effects: Vec::new(),
     })
 }
@@ -1350,7 +1403,9 @@ fn add_effect_manifest(diff: &mut WriteDiff, results: &[WriteOpResult]) {
     }
     if !diff.effects.is_empty() {
         diff.exact = false;
-        diff.precision = "exact_cells_names_tables_plus_declared_effects".to_string();
+        if diff.precision != "truncated_sample" {
+            diff.precision = "exact_cells_names_tables_plus_declared_effects".to_string();
+        }
     }
 }
 
@@ -3241,13 +3296,7 @@ fn prepare_common_transaction(
             }
         }
     }
-    let candidate_diff = WriteDiff {
-        change_count: changes.len(),
-        exact: true,
-        precision: "exact_baseline_to_result".into(),
-        changes,
-        effects: Vec::new(),
-    };
+    let candidate_diff = bounded_write_diff(changes);
     let revision_before = session.revision();
     let applied = results
         .iter()
