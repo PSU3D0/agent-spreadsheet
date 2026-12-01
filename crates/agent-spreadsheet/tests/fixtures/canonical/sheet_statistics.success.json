@@ -1,12 +1,9 @@
 {
   "data": {
     "column_count": 3,
-    "density": 0.3333333432674408,
+    "density": 1.0,
     "duplicate_warnings": [],
-    "null_counts": {
-      "B": 1,
-      "C": 1
-    },
+    "null_counts": {},
     "numeric_columns": [
       {
         "column": "A",
@@ -23,17 +20,29 @@
       },
       {
         "column": "B",
-        "header": null,
-        "max": null,
-        "mean": null,
-        "min": null
+        "header": "2",
+        "max": 2.0,
+        "mean": 2.0,
+        "min": 2.0,
+        "samples": [
+          {
+            "kind": "Number",
+            "value": 2.0
+          }
+        ]
       },
       {
         "column": "C",
-        "header": null,
-        "max": null,
-        "mean": null,
-        "min": null
+        "header": "3",
+        "max": 3.0,
+        "mean": 3.0,
+        "min": 3.0,
+        "samples": [
+          {
+            "kind": "Number",
+            "value": 3.0
+          }
+        ]
       }
     ],
     "row_count": 1,
