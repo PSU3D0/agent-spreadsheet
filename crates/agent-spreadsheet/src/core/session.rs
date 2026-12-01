@@ -545,7 +545,10 @@ impl WorkbookSession {
         let sheet = self.sheet_by_name_required(&sheet_name)?;
 
         let bounds = if let Some(range) = params.range.as_ref() {
-            parse_range_bounds(range)?
+            let mut parsed = parse_range_bounds(range)?;
+            parsed.max_col = parsed.max_col.min(sheet.highest_column().max(1));
+            parsed.max_row = parsed.max_row.min(sheet.highest_row().max(1));
+            parsed
         } else {
             RangeBounds {
                 min_col: 1,

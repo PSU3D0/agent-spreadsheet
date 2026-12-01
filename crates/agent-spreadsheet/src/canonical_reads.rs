@@ -1410,7 +1410,48 @@ pub fn read_cells_from_view<S: crate::workbook::WorkbookReadSource>(
                     continue;
                 }
                 let remaining = requested_rows as usize - rows_returned;
-                let candidate_end = r2.min(r1.saturating_add(remaining as u32).saturating_sub(1));
+                let column_count = (c2 - c1 + 1) as usize;
+                if let Some(limit) = max_cells
+                    && column_count > limit
+                {
+                    return Err(canonical_error(
+                        CanonicalErrorCode::RowExceedsBudget,
+                        operation,
+                        format!(
+                            "range {} has {} columns, exceeding max_cells budget {}",
+                            requested_range, column_count, limit
+                        ),
+                        None,
+                    ));
+                }
+                let budget_rows = max_cells
+                    .map(|limit| limit.saturating_sub(cells_returned) / column_count)
+                    .unwrap_or(remaining);
+                let rows_to_read = if budget_rows == 0 && blocks.is_empty() {
+                    1
+                } else {
+                    remaining.min(budget_rows)
+                };
+                if rows_to_read == 0 {
+                    next_cursor = Some(
+                        encode_cursor(&ReadCellsCursor {
+                            revision_id: revision_id.to_string(),
+                            fingerprint: fingerprint.clone(),
+                            selection_index: index,
+                            next_row: r1,
+                        })
+                        .map_err(|error| {
+                            canonical_error(
+                                CanonicalErrorCode::OperationFailed,
+                                operation,
+                                error.to_string(),
+                                None,
+                            )
+                        })?,
+                    );
+                    break;
+                }
+                let candidate_end = r2.min(r1.saturating_add(rows_to_read as u32).saturating_sub(1));
                 let snapshots = tools::range_rows_from_view(
                     workbook,
                     &request.sheet_name,
@@ -1429,7 +1470,6 @@ pub fn read_cells_from_view<S: crate::workbook::WorkbookReadSource>(
                         None,
                     )
                 })?;
-                let column_count = (c2 - c1 + 1) as usize;
                 let build_block = |count: usize| {
                     let returned_end = r1 + count as u32 - 1;
                     let returned_range = range_string(c1, r1, c2, returned_end);
@@ -2775,9 +2815,27 @@ pub async fn execute_export_grid(
     } else {
         r1
     };
+    let cols = (c2 - c1 + 1) as usize;
+    let max_cells = state.config().max_cells();
+    if let Some(limit) = max_cells
+        && cols > limit
+    {
+        return Err(canonical_error(
+            CanonicalErrorCode::RowExceedsBudget,
+            operation,
+            format!(
+                "export_grid range has {cols} columns, exceeding max_cells budget {limit}"
+            ),
+            None,
+        ));
+    }
+    let page_rows = request.page_size.unwrap_or(500).clamp(1, 5000);
+    let budget_rows = max_cells
+        .map(|limit| (limit / cols.max(1)).max(1).min(u32::MAX as usize) as u32)
+        .unwrap_or(page_rows);
     let end_row = r2.min(
         start_row
-            .saturating_add(request.page_size.unwrap_or(500).clamp(1, 5000))
+            .saturating_add(page_rows.min(budget_rows))
             .saturating_sub(1),
     );
     let returned_range = range_string(c1, start_row, c2, end_row);

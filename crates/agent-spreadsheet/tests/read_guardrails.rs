@@ -415,3 +415,48 @@ async fn inspect_cells_payload_truncation_signals_budget() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn read_table_and_inspect_cells_clamp_or_reject_wide_ranges_without_oom() -> Result<()> {
+    let workspace = support::TestWorkspace::new();
+    workspace.create_workbook("wide_clamp.xlsx", build_wide_workbook);
+    let state = workspace.app_state();
+    let workbook_id = get_workbook_id(state.clone()).await;
+
+    // Sheet has 10 columns x 101 rows; asking for A1:XFD20 must clamp to 10 columns, not 16,384
+    let table = agent_spreadsheet_mcp::tools::read_table(
+        state.clone(),
+        agent_spreadsheet_mcp::tools::ReadTableParams {
+            workbook_or_fork_id: workbook_id.clone(),
+            sheet_name: Some("Sheet1".to_string()),
+            range: Some("A1:XFD20".to_string()),
+            format: Some(agent_spreadsheet_mcp::model::TableOutputFormat::Values),
+            limit: Some(10),
+            ..Default::default()
+        },
+    )
+    .await?;
+    assert_eq!(
+        table.headers.len(),
+        10,
+        "read_table must clamp wide explicit range to sheet width"
+    );
+
+    // inspect_cells on a massive range must reject immediately without expanding billions of coords
+    let inspect_err = inspect_cells(
+        state,
+        InspectCellsParams {
+            workbook_or_fork_id: workbook_id,
+            sheet_name: "Sheet1".to_string(),
+            targets: vec!["A1:XFD200001".to_string()],
+            include_empty: Some(false),
+            budget: None,
+        },
+    )
+    .await;
+    assert!(
+        inspect_err.is_err(),
+        "inspect_cells must reject oversized range immediately"
+    );
+    Ok(())
+}
