@@ -2603,16 +2603,160 @@ fn canonical_response_from_prepared(
     }
 }
 
+fn feed_hash_str(hasher: &mut sha2::Sha256, value: &str) {
+    use sha2::Digest;
+    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(value.as_bytes());
+}
+
 fn logical_workbook_sha256(bytes: &[u8]) -> Result<String> {
-    let mut book = crate::xlsx_import::read_reader(std::io::Cursor::new(bytes), true)?;
-    for sheet in book.sheet_collection_mut() {
-        for cell in sheet.cells_mut() {
+    use sha2::Digest;
+    let book = crate::xlsx_import::read_reader(std::io::Cursor::new(bytes), true)?;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"logical-workbook-v2\0");
+
+    let mut wb_names: Vec<(String, u32, String)> = book
+        .defined_names()
+        .iter()
+        .map(|n| (n.name().to_string(), n.local_sheet_id(), n.address()))
+        .collect();
+    wb_names.sort();
+    hasher.update((wb_names.len() as u64).to_le_bytes());
+    for (name, scope, addr) in wb_names {
+        feed_hash_str(&mut hasher, &name);
+        hasher.update(scope.to_le_bytes());
+        feed_hash_str(&mut hasher, &addr);
+    }
+
+    let sheets = book.sheet_collection();
+    hasher.update((sheets.len() as u64).to_le_bytes());
+    for sheet in sheets {
+        feed_hash_str(&mut hasher, sheet.name());
+        feed_hash_str(&mut hasher, &format!("{:?}", sheet.state()));
+        feed_hash_str(
+            &mut hasher,
+            &sheet
+                .auto_filter()
+                .map(|f| f.range().range())
+                .unwrap_or_default(),
+        );
+        feed_hash_str(&mut hasher, &format!("{:?}", sheet.sheets_views()));
+
+        let mut merges: Vec<String> = sheet.merge_cells().iter().map(|m| m.range()).collect();
+        merges.sort();
+        hasher.update((merges.len() as u64).to_le_bytes());
+        for merge in merges {
+            feed_hash_str(&mut hasher, &merge);
+        }
+
+        let mut tables: Vec<String> = sheet.tables().iter().map(|t| format!("{t:?}")).collect();
+        tables.sort();
+        hasher.update((tables.len() as u64).to_le_bytes());
+        for table in tables {
+            feed_hash_str(&mut hasher, &table);
+        }
+
+        let mut sheet_names: Vec<(String, u32, String)> = sheet
+            .defined_names()
+            .iter()
+            .map(|n| (n.name().to_string(), n.local_sheet_id(), n.address()))
+            .collect();
+        sheet_names.sort();
+        hasher.update((sheet_names.len() as u64).to_le_bytes());
+        for (name, scope, addr) in sheet_names {
+            feed_hash_str(&mut hasher, &name);
+            hasher.update(scope.to_le_bytes());
+            feed_hash_str(&mut hasher, &addr);
+        }
+
+        let mut cols: Vec<(u32, String)> = sheet
+            .column_dimensions()
+            .iter()
+            .map(|c| {
+                (
+                    c.col_num(),
+                    format!("{}:{}:{}", c.width(), c.hidden(), c.best_fit()),
+                )
+            })
+            .collect();
+        cols.sort();
+        hasher.update((cols.len() as u64).to_le_bytes());
+        for (col_num, desc) in cols {
+            hasher.update(col_num.to_le_bytes());
+            feed_hash_str(&mut hasher, &desc);
+        }
+
+        let mut rows: Vec<(u32, String)> = sheet
+            .row_dimensions()
+            .iter()
+            .map(|r| (r.row_num(), format!("{}:{}", r.height(), r.hidden())))
+            .collect();
+        rows.sort();
+        hasher.update((rows.len() as u64).to_le_bytes());
+        for (row_num, desc) in rows {
+            hasher.update(row_num.to_le_bytes());
+            feed_hash_str(&mut hasher, &desc);
+        }
+
+        let mut cfs: Vec<String> = sheet
+            .conditional_formatting_collection()
+            .iter()
+            .map(|cf| format!("{cf:?}"))
+            .collect();
+        cfs.sort();
+        hasher.update((cfs.len() as u64).to_le_bytes());
+        for cf in cfs {
+            feed_hash_str(&mut hasher, &cf);
+        }
+
+        feed_hash_str(&mut hasher, &format!("{:?}", sheet.data_validations()));
+
+        let mut comments: Vec<(u32, u32, String, String)> = sheet
+            .comments()
+            .iter()
+            .map(|c| {
+                (
+                    c.coordinate().col_num(),
+                    c.coordinate().row_num(),
+                    c.author().to_string(),
+                    format!("{:?}", c.text()),
+                )
+            })
+            .collect();
+        comments.sort();
+        hasher.update((comments.len() as u64).to_le_bytes());
+        for (col, row, author, text) in comments {
+            hasher.update(col.to_le_bytes());
+            hasher.update(row.to_le_bytes());
+            feed_hash_str(&mut hasher, &author);
+            feed_hash_str(&mut hasher, &text);
+        }
+
+        let mut cells: Vec<(u32, u32, &umya_spreadsheet::Cell)> = sheet
+            .cells()
+            .iter()
+            .map(|cell| (cell.coordinate().col_num(), cell.coordinate().row_num(), *cell))
+            .collect();
+        cells.sort_unstable_by_key(|(col, row, _)| (*col, *row));
+        hasher.update((cells.len() as u64).to_le_bytes());
+        for (col, row, cell) in cells {
+            hasher.update(col.to_le_bytes());
+            hasher.update(row.to_le_bytes());
             if cell.is_formula() {
-                cell.set_formula_result_blank();
+                // Exclude cached formula results so recalculation never changes the logical hash.
+                hasher.update(b"F");
+                feed_hash_str(&mut hasher, cell.formula());
+                feed_hash_str(&mut hasher, &format!("{:?}", cell.formula_obj()));
+            } else {
+                hasher.update(b"V");
+                feed_hash_str(&mut hasher, cell.data_type());
+                feed_hash_str(&mut hasher, &cell.value());
             }
+            feed_hash_str(&mut hasher, &format!("{:?}", cell.style()));
         }
     }
-    Ok(crate::utils::hash_bytes_sha256_hex(&workbook_bytes(&book)?))
+
+    Ok(format!("{:x}", hasher.finalize()))
 }
 
 fn workbook_bytes(book: &umya_spreadsheet::Workbook) -> Result<Vec<u8>> {
