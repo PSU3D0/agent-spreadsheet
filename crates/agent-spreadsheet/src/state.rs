@@ -187,11 +187,23 @@ impl AppState {
     pub async fn open_workbook(&self, workbook_id: &WorkbookId) -> Result<Arc<WorkbookContext>> {
         let resolved = self.repository.resolve(workbook_id)?;
         let canonical = resolved.workbook_id.clone();
+        let mut stale_evicted = false;
         {
             let mut cache = self.cache.write();
             if let Some(entry) = cache.get(&canonical) {
-                return Ok(entry.clone());
+                let fresh = resolved
+                    .revision_id
+                    .as_deref()
+                    .is_none_or(|rev| entry.revision_id == rev);
+                if fresh {
+                    return Ok(entry.clone());
+                }
+                cache.pop(&canonical);
+                stale_evicted = true;
             }
+        }
+        if stale_evicted {
+            self.invalidate_calculation(&canonical);
         }
 
         let repo = self.repository.clone();

@@ -64,3 +64,68 @@ fn path_repo_stable_id_and_revision_behavior() -> Result<()> {
     assert_eq!(resolved_short.workbook_id, stable_id_1);
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn open_workbook_reloads_after_on_disk_replacement_with_and_without_list() -> Result<()> {
+    let workspace = support::TestWorkspace::new();
+    let path = workspace.create_workbook("live.xlsx", |book| {
+        let sheet = book.sheet_by_name_mut("Sheet1").ok().unwrap();
+        sheet.cell_mut("A1").set_value("v1");
+    });
+
+    let state = workspace.app_state();
+    let id = state
+        .list_workbooks(WorkbookFilter::default())?
+        .workbooks[0]
+        .workbook_id
+        .clone();
+
+    let first = state.open_workbook(&id).await?;
+    assert_eq!(
+        first
+            .with_sheet("Sheet1", |s| s.cell("A1").unwrap().value().to_string())?,
+        "v1"
+    );
+
+    // Replace via atomic rename (like Save / upload) and call list_workbooks first
+    let tmp = workspace.path("live.v2.xlsx");
+    let mut book = umya_spreadsheet::reader::xlsx::read(&path)?;
+    book.sheet_by_name_mut("Sheet1")
+        .ok()
+        .unwrap()
+        .cell_mut("A1")
+        .set_value("v2-longer-content");
+    umya_spreadsheet::writer::xlsx::write(&book, &tmp)?;
+    fs::rename(&tmp, &path)?;
+
+    let listed = state.list_workbooks(WorkbookFilter::default())?;
+    let rev_v2 = listed.workbooks[0].revision_id.clone().unwrap();
+    assert_ne!(rev_v2, first.revision_id);
+
+    let second = state.open_workbook(&id).await?;
+    assert_eq!(second.revision_id, rev_v2);
+    assert_eq!(
+        second
+            .with_sheet("Sheet1", |s| s.cell("A1").unwrap().value().to_string())?,
+        "v2-longer-content"
+    );
+
+    // Replace again WITHOUT calling list_workbooks first
+    let tmp3 = workspace.path("live.v3.xlsx");
+    book.sheet_by_name_mut("Sheet1")
+        .ok()
+        .unwrap()
+        .cell_mut("A1")
+        .set_value("v3-direct-open-reload");
+    umya_spreadsheet::writer::xlsx::write(&book, &tmp3)?;
+    fs::rename(&tmp3, &path)?;
+
+    let third = state.open_workbook(&id).await?;
+    assert_ne!(third.revision_id, second.revision_id);
+    assert_eq!(
+        third
+            .with_sheet("Sheet1", |s| s.cell("A1").unwrap().value().to_string())?,
+        "v3-direct-open-reload"
+    );
+    Ok(())
+}

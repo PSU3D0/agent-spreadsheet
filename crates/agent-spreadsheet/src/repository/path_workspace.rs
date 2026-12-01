@@ -56,6 +56,7 @@ impl PathWorkspaceRepository {
                 path: located.path.clone(),
                 short_id: located.short_id.clone(),
                 revision_id: located.revision_id.clone(),
+                fingerprint: located.fingerprint,
             },
         );
 
@@ -106,6 +107,7 @@ impl PathWorkspaceRepository {
                 .and_then(system_time_to_rfc3339)
                 .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true)),
             revision_id: Some(hash_file_sha256_hex(path)?),
+            fingerprint: FileFingerprint::from_metadata(&metadata),
         })
     }
 
@@ -196,13 +198,28 @@ impl WorkbookRepository for PathWorkspaceRepository {
 
         if let Some(canonical_id) = self.lookup_indexed(id_or_alias) {
             let indexed = self.index.read().get(&canonical_id).cloned();
-            if let Some(indexed) = indexed {
-                return Ok(ResolvedWorkbookRef {
-                    workbook_id: canonical_id,
-                    short_id: indexed.short_id,
-                    revision_id: indexed.revision_id,
-                    source: WorkbookSource::Path(indexed.path),
-                });
+            if let Some(mut indexed) = indexed {
+                match fs::metadata(&indexed.path) {
+                    Ok(metadata) => {
+                        let current = FileFingerprint::from_metadata(&metadata);
+                        if current != indexed.fingerprint || indexed.revision_id.is_none() {
+                            let refreshed = hash_file_sha256_hex(&indexed.path)?;
+                            indexed.revision_id = Some(refreshed);
+                            indexed.fingerprint = current;
+                            self.index.write().insert(canonical_id.clone(), indexed.clone());
+                        }
+                        return Ok(ResolvedWorkbookRef {
+                            workbook_id: canonical_id,
+                            short_id: indexed.short_id,
+                            revision_id: indexed.revision_id,
+                            source: WorkbookSource::Path(indexed.path),
+                        });
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        self.index.write().remove(&canonical_id);
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
         }
 
@@ -248,6 +265,7 @@ struct LocatedWorkbook {
     bytes: u64,
     last_modified: Option<String>,
     revision_id: Option<String>,
+    fingerprint: FileFingerprint,
 }
 
 impl LocatedWorkbook {
@@ -261,11 +279,50 @@ impl LocatedWorkbook {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    bytes: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileFingerprint {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                bytes: metadata.len(),
+                modified: metadata.modified().ok(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                bytes: metadata.len(),
+                modified: metadata.modified().ok(),
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct IndexedWorkbook {
     path: PathBuf,
     short_id: String,
     revision_id: Option<String>,
+    fingerprint: FileFingerprint,
 }
 
 fn derive_folder(config: &Arc<ServerConfig>, path: &Path) -> Option<String> {
