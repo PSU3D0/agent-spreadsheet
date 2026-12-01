@@ -44,6 +44,7 @@ const KV_MIN_PAIRS: u32 = 3;
 const KV_MIN_PAIR_RATIO: f32 = 0.3;
 
 const HEADER_MAX_SCAN_ROWS: u32 = 2;
+const HEADER_BANNER_MAX_SCAN_ROWS: u32 = 15;
 const HEADER_LONG_STRING_PENALTY_THRESHOLD: usize = 40;
 const HEADER_LONG_STRING_PENALTY: f32 = 1.5;
 const HEADER_PROPER_NOUN_MIN_LEN: usize = 5;
@@ -1805,11 +1806,17 @@ fn detect_headers(occupancy: &Occupancy, rect: &Rect) -> HeaderInfo {
     }
 
     let mut candidates = Vec::new();
-    let max_row = rect
+    let banner_cap = rect
+        .start_row
+        .saturating_add(HEADER_BANNER_MAX_SCAN_ROWS)
+        .min(rect.end_row);
+    let mut scan_end = rect
         .start_row
         .saturating_add(HEADER_MAX_SCAN_ROWS)
         .min(rect.end_row);
-    for row in rect.start_row..=max_row {
+    let mut saw_dense_row = false;
+    let mut row = rect.start_row;
+    while row <= banner_cap {
         let mut text = 0;
         let mut numbers = 0;
         let mut non_empty = 0;
@@ -1842,19 +1849,34 @@ fn detect_headers(occupancy: &Occupancy, rect: &Rect) -> HeaderInfo {
                 }
             }
         }
-        if non_empty == 0 {
-            continue;
+        let is_dense = if width >= 3 {
+            non_empty * 2 >= width
+        } else {
+            non_empty == width
+        };
+        if !saw_dense_row && is_dense {
+            saw_dense_row = true;
+            scan_end = row
+                .saturating_add(HEADER_MAX_SCAN_ROWS)
+                .min(rect.end_row)
+                .max(scan_end);
         }
-        let score = text as f32 + unique.len() as f32 * HEADER_UNIQUE_BONUS
-            - numbers as f32 * HEADER_NUMBER_PENALTY
-            - data_like_penalty
-            + year_like_bonus;
-        candidates.push((row, score, text, non_empty));
+        if non_empty > 0 {
+            let score = text as f32 + unique.len() as f32 * HEADER_UNIQUE_BONUS
+                - numbers as f32 * HEADER_NUMBER_PENALTY
+                - data_like_penalty
+                + year_like_bonus;
+            candidates.push((row, score, text, non_empty));
+        }
+        if saw_dense_row && row >= scan_end {
+            break;
+        }
+        row += 1;
     }
 
     let is_single_col = rect.start_col == rect.end_col;
 
-    let header_candidates: Vec<&(u32, f32, u32, u32)> = candidates
+    let mut header_candidates: Vec<&(u32, f32, u32, u32)> = candidates
         .iter()
         .filter(|(_, score, text, non_empty)| {
             *text >= 1
@@ -1862,6 +1884,13 @@ fn detect_headers(occupancy: &Occupancy, rect: &Rect) -> HeaderInfo {
                 && (!is_single_col || *score > HEADER_SINGLE_COL_MIN_SCORE)
         })
         .collect();
+    if width >= 3
+        && header_candidates
+            .iter()
+            .any(|(_, _, _, non_empty)| *non_empty * 2 >= width)
+    {
+        header_candidates.retain(|(_, _, _, non_empty)| *non_empty * 2 >= width);
+    }
 
     let best = header_candidates.iter().copied().max_by(|a, b| {
         a.1.partial_cmp(&b.1)
